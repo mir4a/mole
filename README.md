@@ -154,25 +154,38 @@ built-in** goes back to it at any time.
 ## Freehand (experiment)
 
 `freehand.html` (linked from the start screen) is a separate proof of concept.
-The camera picture fills the screen, and glossy pipes are drawn over it, fixed
-in the room, from the phone's sensors (`js/freehand-path.js`):
+The phone works like a pencil, drawing a glossy pipe that stays in the room,
+over the camera picture (`js/freehand-path.js`). The pencil's tip is 30 cm in
+front of the camera, and it moves only when the phone does:
 
-- **Orientation:** the browser's fused `deviceorientation` sets where the
-  camera looks.
-- **Bends:** the pipe's head stays 1.2 m in front of the camera and 0.3 m
-  below eye level, so turning the phone bends the pipe. A sharp bend starts a
-  new pipe in the next colour, with a ball joint.
-- **Walking:** the phone can't measure how far it moves (double integration
-  drifts by metres in seconds). So the viewer walks along the phone's heading
-  at a pace guessed from the step bounce: the RMS of `devicemotion`
-  acceleration over a second, nothing when held still.
+- **Turning** the phone swings the tip. The browser's fused
+  `deviceorientation` gives the camera's attitude.
+- **Moving** the phone moves the tip with it. The hand's movement is measured
+  stroke by stroke:
+  - a stroke starts when the gravity-free acceleration (`devicemotion`)
+    rises;
+  - it is turned into the room's frame and integrated twice;
+  - when the phone is still again, its velocity must be zero, so the velocity
+    error found then is taken off the whole stroke as a constant bias. This is
+    the zero-velocity trick the metro tracker uses at stations.
+- **Sign check:** the sign of the platform's acceleration (flipped on iPhone)
+  comes from gravity, which must point down.
+- **Held still,** nothing moves. In the tests a 32 cm stroke with a
+  0.05 m/s² sensor bias comes out at 32.4 cm and stays put afterwards.
+- **Long strokes drift more:** the error grows with the square of the stroke's
+  length in time. A stroke is closed after 6 s.
+
+The pipe is one colour and one continuous tube. It is built in chunks that
+share the curve's tangent at their ends, and it has rounded ends of its own
+radius.
 
 **Record** saves the camera video (MediaRecorder: mp4 on iPhone, webm
 elsewhere) and the sensor samples to IndexedDB. **Play** plays the video and
-rebuilds the pipes from the samples on the video's clock, so seeking works too.
+rebuilds the pipe from the samples on the video's clock, so seeking works too.
 Without a camera only the movements are recorded and play over black. The
 camera's field of view is assumed (65° across the long side), which is typical
-for a phone's main camera.
+for a phone's main camera. From the console, `moleFreehand.freeCamera = true`
+detaches the 3D camera to look at a drawing from outside.
 
 ## Run it
 

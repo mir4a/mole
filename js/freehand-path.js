@@ -1,35 +1,37 @@
 // Freehand mode, the part without a browser: turns the phone's orientation
-// and motion samples into a pipe that grows through the room.
+// and motion samples into a pipe drawn like a pencil line in the room.
 //
 // World frame: three.js style, y up, the start's horizontal heading arbitrary
 // (iOS reports alpha relative to where the page started). The camera looks
-// along -z of the phone, out of its back.
+// along -z of the phone, out of its back; the camera's axes are the phone's
+// own (x right, y to the top edge, z out of the screen).
 //
-// The phone can't measure how far a hand moves (double-integrating the
-// accelerometer drifts by metres within seconds), only how it turns. So:
-//  - the viewer walks forward along the phone's horizontal heading at a speed
-//    taken from how much the phone shakes (walking bounce), not at all when it
-//    is held still;
-//  - the pipe's head stays REACH metres in front of the camera and DROP below
-//    eye level, so turning the phone bends the pipe and walking stretches it
-//    out under and ahead of you.
-// Everything drawn stays where it was put: turn around and the pipe is behind.
+// The pencil's tip is REACH in front of the camera. It moves only when the
+// phone does:
+//  - turning the phone swings the tip (orientation is measured well);
+//  - moving the phone moves the tip with it. A hand's movement is measured
+//    stroke by stroke: the gravity-free acceleration, turned into the room's
+//    frame, is integrated twice from the moment the phone starts moving, and
+//    when it is still again its velocity must be zero, so the velocity error
+//    found then is taken off the whole stroke as a constant bias (the same
+//    zero-velocity trick the metro tracker uses at stations).
+// Held still, nothing changes: tremor moves the tip by less than a STEP.
 //
 // Samples are compact arrays (also the recording format):
-//   ['o', tMs, alpha, beta, gamma, screenAngle]   deviceorientation, degrees
-//   ['m', tMs, ax, ay, az]                        devicemotion.acceleration, m/s²
+//   ['o', tMs, alpha, beta, gamma, screenAngle]          deviceorientation, degrees
+//   ['m', tMs, ax, ay, az, gx, gy, gz]                   devicemotion: acceleration
+//                                                        and accelerationIncludingGravity, m/s²
+// (Clips from the first version have no g*: their sign is taken from the platform.)
 
 const DEG = Math.PI / 180;
-const REACH = 1.2;       // m from the camera to the pipe's head
-const DROP = 0.3;        // m below eye level: walking over the pipe never puts the camera inside it
-const STEP = 0.04;       // m between pipe points
-const HEAD_TAU = 0.12;   // s, smoothing of the head (hand tremor)
-const SHAKE_WIN = 1000;  // ms of motion for the shake level
-const SHAKE_FLOOR = 0.35; // m/s² RMS of a phone held in a hand: no walking
-const SHAKE_GAIN = 0.8;  // (m/s) per (m/s²) of RMS above the floor
-const V_MAX = 2;         // m/s, a brisk walk
-const V_TAU = 0.6;       // s, how fast the speed follows the shake
-const BEND = 35 * DEG;   // a turn sharper than this over ~2 STEPs starts a new pipe
+const REACH = 0.3;        // m from the camera to the pencil's tip
+const STEP = 0.006;       // m between pipe points
+const TIP_TAU = 0.03;     // s, smoothing of the tip
+const STILL_WIN = 250;    // ms of motion for the stillness test
+const START_ACC = 0.45;   // m/s² RMS: the phone is being moved
+const STILL_ACC = 0.18;   // m/s² RMS: ... and is held still again
+const STILL_SEC = 0.15;   // s below STILL_ACC that end a stroke
+const MAX_STROKE = 6;     // s: past this, end the stroke anyway (drift grows with t²)
 
 // ---------- quaternions [x, y, z, w] ----------
 
@@ -94,79 +96,119 @@ export function quatSlerp(a, b, t) {
 // ---------- the pipe ----------
 
 /**
- * Feed samples in time order with push(); read points ({ p, t, run }) and the
- * pose. Runs are pieces of pipe between sharp bends; each run gets its own
- * colour and a ball joint at each end.
+ * Feed samples in time order with push(); read points ({ p, t }) and the
+ * pose. Corrections at the end of a stroke move points already drawn:
+ * `dirtyFrom` is the first point index that changed since the caller last
+ * reset it.
  */
 export class PipeBuilder {
-  constructor() {
-    this.points = [];      // { p: [x, y, z], t, run }
+  constructor({ accSign = null } = {}) {
+    this.points = [];      // { p: [x, y, z], t }
     this.poses = [];       // { t, q, pos } at every orientation sample (for replays)
     this.q = null;
-    this.pos = [0, 0, 0];  // the viewer (camera), metres
-    this.head = null;
-    this.v = 0;
-    this.shake = [];       // [t, |a|²]
-    this.shakeSum = 0;
-    this.run = 0;
+    this.pos = [0, 0, 0];  // the phone (camera), metres
+    this.vel = [0, 0, 0];
+    this.tip = null;
+    this.accSign = accSign; // +1 as the spec says, -1 on iPhone (found from gravity)
+    this.win = [];         // [t, |a|²] for the stillness test
+    this.winSum = 0;
+    this.stroke = null;    // { t0, iPoint, iPose }
+    this.stillFor = 0;
     this.length = 0;
     this.lastT = null;
+    this.lastMotionT = null;
+    this.dirtyFrom = Infinity;
   }
 
   push(s) {
-    if (s[0] === 'm') return this.pushMotion(s[1], s[2], s[3], s[4]);
+    if (s[0] === 'm') return this.pushMotion(s[1], [s[2], s[3], s[4]], s[5] == null ? null : [s[5], s[6], s[7]]);
     if (s[0] === 'o') return this.pushOrientation(s[1], s[2], s[3], s[4], s[5]);
   }
 
-  pushMotion(t, x, y, z) {
-    if (x == null) return;
-    const e = x * x + y * y + z * z;
-    this.shake.push([t, e]);
-    this.shakeSum += e;
-    while (this.shake.length && t - this.shake[0][0] > SHAKE_WIN) this.shakeSum -= this.shake.shift()[1];
+  get moving() { return !!this.stroke; }
+
+  /** RMS of the gravity-free acceleration over the last STILL_WIN ms. */
+  get rms() { return this.win.length ? Math.sqrt(Math.max(this.winSum, 0) / this.win.length) : 0; }
+
+  pushMotion(t, a, g) {
+    if (a[0] == null) return;
+    const dt = this.lastMotionT == null ? 0 : Math.min(Math.max((t - this.lastMotionT) / 1000, 0), 0.1);
+    this.lastMotionT = t;
+    // which way the platform's acceleration points: gravity, turned into the
+    // room, must point up (the spec) or down (iPhone)
+    if (this.accSign == null && g && this.q && !this.stroke) {
+      const gw = quatRotate(this.q, g), m = Math.hypot(...gw);
+      if (m > 8 && m < 11.5 && Math.abs(gw[1]) > 0.9 * m) this.accSign = Math.sign(gw[1]);
+    }
+    const e = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+    this.win.push([t, e]);
+    this.winSum += e;
+    while (this.win.length && t - this.win[0][0] > STILL_WIN) this.winSum -= this.win.shift()[1];
+    if (!this.q || this.accSign == null) return;
+
+    const rms = this.rms;
+    if (!this.stroke) {
+      if (rms < START_ACC) return;
+      this.stroke = { t0: t, iPoint: this.points.length, iPose: this.poses.length };
+      this.vel = [0, 0, 0];
+      this.stillFor = 0;
+    }
+    const aw = quatRotate(this.q, a).map((x) => x * this.accSign);
+    for (let i = 0; i < 3; i++) {
+      this.vel[i] += aw[i] * dt;
+      this.pos[i] += this.vel[i] * dt;
+    }
+    this.stillFor = rms < STILL_ACC ? this.stillFor + dt : 0;
+    if (this.stillFor >= STILL_SEC || (t - this.stroke.t0) / 1000 > MAX_STROKE) this.endStroke(t);
+    this.moveTip(t, dt);
   }
 
-  /** Shake level: RMS of the gravity-free acceleration over the last second. */
-  get rms() { return this.shake.length ? Math.sqrt(Math.max(this.shakeSum, 0) / this.shake.length) : 0; }
+  /** Still again: the velocity must be zero, so its error is a bias over the stroke. */
+  endStroke(t) {
+    const st = this.stroke, T = (t - st.t0) / 1000;
+    this.stroke = null;
+    if (T <= 0) return;
+    const b = this.vel.map((v) => v / T);
+    const off = (tp) => { const s = Math.max(0, (tp - st.t0) / 1000); return b.map((x) => -0.5 * x * s * s); };
+    for (let i = st.iPoint; i < this.points.length; i++) {
+      const o = off(this.points[i].t);
+      this.points[i].p = this.points[i].p.map((x, k) => x + o[k]);
+    }
+    for (let i = st.iPose; i < this.poses.length; i++) {
+      const o = off(this.poses[i].t);
+      this.poses[i].pos = this.poses[i].pos.map((x, k) => x + o[k]);
+    }
+    const o = off(t);
+    this.pos = this.pos.map((x, k) => x + o[k]);
+    if (this.tip) this.tip = this.tip.map((x, k) => x + o[k]);
+    this.vel = [0, 0, 0];
+    this.dirtyFrom = Math.min(this.dirtyFrom, Math.max(st.iPoint - 1, 0));
+    this.length = 0;
+    for (let i = 1; i < this.points.length; i++) this.length += dist(this.points[i - 1].p, this.points[i].p);
+  }
 
   pushOrientation(t, alpha, beta, gamma, screen) {
     if (alpha == null || beta == null || gamma == null) return;
     const dt = this.lastT == null ? 0 : Math.min(Math.max((t - this.lastT) / 1000, 0), 0.2);
     this.lastT = t;
     this.q = cameraQuat(alpha, beta, gamma, screen || 0);
-    const fwd = quatRotate(this.q, [0, 0, -1]);
-
-    // walk: along the horizontal heading, at a speed from the shake
-    const target = Math.min(Math.max((this.rms - SHAKE_FLOOR) * SHAKE_GAIN, 0), V_MAX);
-    this.v += (target - this.v) * (1 - Math.exp(-dt / V_TAU));
-    const h = Math.hypot(fwd[0], fwd[2]);
-    if (h > 0.2 && this.v > 0.01) {
-      this.pos = [this.pos[0] + (fwd[0] / h) * this.v * dt, this.pos[1], this.pos[2] + (fwd[2] / h) * this.v * dt];
-    }
     this.poses.push({ t, q: this.q, pos: this.pos.slice() });
-
-    // head: REACH in front of the camera, smoothed
-    const want = this.pos.map((x, i) => x + fwd[i] * REACH - (i === 1 ? DROP : 0));
-    if (!this.head) this.head = want;
-    else {
-      const k = 1 - Math.exp(-dt / HEAD_TAU);
-      this.head = this.head.map((x, i) => x + (want[i] - x) * k);
-    }
-    this.addPoint(t);
+    this.moveTip(t, dt);
   }
 
-  addPoint(t) {
-    const pts = this.points, last = pts.at(-1);
-    if (last && dist(last.p, this.head) < STEP) return;
-    if (last) {
-      this.length += dist(last.p, this.head);
-      const prev = pts.at(-3);
-      if (prev && prev.run === this.run && angle(sub(last.p, prev.p), sub(this.head, last.p)) > BEND) {
-        this.run++;
-        pts.push({ p: last.p.slice(), t, run: this.run }); // the new pipe starts at the joint
-      }
+  moveTip(t, dt) {
+    if (!this.q) return;
+    const fwd = quatRotate(this.q, [0, 0, -1]);
+    const want = this.pos.map((x, i) => x + fwd[i] * REACH);
+    if (!this.tip) this.tip = want;
+    else {
+      const k = 1 - Math.exp(-dt / TIP_TAU);
+      this.tip = this.tip.map((x, i) => x + (want[i] - x) * k);
     }
-    pts.push({ p: this.head.slice(), t, run: this.run });
+    const last = this.points.at(-1);
+    if (last && dist(last.p, this.tip) < STEP) return;
+    if (last) this.length += dist(last.p, this.tip);
+    this.points.push({ p: this.tip.slice(), t });
   }
 
   /** Camera pose at time t (ms), between recorded samples. */
@@ -189,17 +231,15 @@ export class PipeBuilder {
   }
 }
 
-/** Builds the whole pipe of a recording at once (for replays). */
-export function buildRecording(samples) {
-  const b = new PipeBuilder();
+/**
+ * Builds the whole pipe of a recording at once (for replays). Clips without
+ * gravity samples take the acceleration's sign from the platform.
+ */
+export function buildRecording(samples, { userAgent = '' } = {}) {
+  const hasG = samples.some((s) => s[0] === 'm' && s[5] != null);
+  const b = new PipeBuilder({ accSign: hasG ? null : /iPhone|iPad|iPod/.test(userAgent) ? -1 : 1 });
   for (const s of samples) b.push(s);
   return b;
 }
 
-const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-function angle(a, b) {
-  const la = Math.hypot(...a), lb = Math.hypot(...b);
-  if (la < 1e-9 || lb < 1e-9) return 0;
-  return Math.acos(Math.min(Math.max((a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb), -1), 1));
-}

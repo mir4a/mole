@@ -88,17 +88,17 @@
   <div class="sheet">
     <header class="brand">
       <h1>M<span>o</span>le <span>freehand</span></h1>
-      <p>pipes in the room, drawn by the phone's motion</p>
+      <p>draw pipes in the room with the phone, like a pencil</p>
     </header>
 
     <section class="card">
       <h2>How it works</h2>
       <ul>
-        <li>The camera shows the room; glossy pipes are drawn over it, fixed in place.</li>
-        <li>Turn the phone and the pipe bends where you point. Walk and it stretches; hold still and it waits.</li>
+        <li>The camera shows the room. The pencil's tip is 30 cm in front of the phone: move or turn the phone and it draws a glossy pipe that stays where you drew it.</li>
+        <li>Hold the phone still and nothing moves. Short strokes with a pause in between work best.</li>
         <li>Record: the video and the phone's movements are saved in this browser. Play a clip back and the pipes grow again in time with it.</li>
       </ul>
-      <p class="note">The phone measures its turns well, but not how far it moves: the walking pace is a rough guess from the step bounce.</p>
+      <p class="note">Turns are measured well. Moves are measured from the accelerometer stroke by stroke, and each stroke is corrected when the phone stops, so long non-stop sweeps drift more than short ones.</p>
       <button id="btn-start" class="primary">Start camera</button>
       <div class="status" id="start-status"></div>
     </section>

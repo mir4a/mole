@@ -166,25 +166,30 @@ for (const [name, o] of [['turn 110°', {}], ['iPhone, turn -70°', { gyroMap: '
   console.log(`\n# stations without a start: ${names?.join(' > ')} → ${ok ? 'OK' : 'FAIL'}`);
   if (!ok) failed++;
 }
-// Freehand: a phone held still draws nothing, walking stretches the pipe
-// forward, a sharp flick starts a new pipe (ball joint), a slow turn doesn't.
-// (From rest a flick just starts the pipe: it has no direction to break yet.)
-{
-  const run = (secs, f) => {
-    const b = new PipeBuilder();
-    for (let i = 0, t = 0; i < secs * 60; i++, t += 1000 / 60) {
-      const { alpha = 0, beta = 90, a = 0.05 * Math.sin(i) } = f(t / 1000);
-      b.push(['m', t, a * 0.3, a, a * 0.4]);
-      b.push(['o', t, alpha, beta, 0, 0]);
+// Freehand pencil: held still (with an accelerometer bias) it draws nothing;
+// a 32 cm stroke comes out 32 cm long and ends where it should, with the
+// iPhone's flipped acceleration as well; turning the phone swings the tip.
+for (const sign of [1, -1]) {
+  const b = new PipeBuilder();
+  let t = 0;
+  const run = (ax, n, alpha = 10) => {
+    for (let i = 0; i < n; i++) {
+      t += 1000 / 60;
+      const noise = 0.03 * Math.sin(t * 0.37), a = [ax + 0.05 + noise, noise, -noise];
+      b.push(['m', t, ...a.map((x) => x * sign), ...[a[0], 9.81 + a[1], a[2]].map((x) => x * sign)]);
+      b.push(['o', t, alpha, 90, 0, 0]);
     }
-    return b;
   };
-  const still = run(10, () => ({}));
-  const walk = run(10, (t) => ({ a: t > 1 ? 2.2 * Math.sin(t * 2 * Math.PI * 1.8) : 0 }));
-  const slow = run(10, (t) => ({ alpha: t * 9 }));
-  const flick = run(5, (t) => ({ alpha: t < 3 ? 0 : 70, a: 2.2 * Math.sin(t * 2 * Math.PI * 1.8) })); // walking, then a flick
-  const ok = still.length < 0.05 && walk.length > 5 && walk.length < 25 && slow.run === 0 && flick.run >= 1;
-  console.log(`\n# freehand: still ${still.length.toFixed(2)} m, walking 10 s ${walk.length.toFixed(1)} m, slow turn ${slow.run + 1} pipe, flick ${flick.run + 1} pipes → ${ok ? 'OK' : 'FAIL'}`);
+  run(0, 300);
+  const still = b.length;
+  run(2, 24); run(-2, 24); run(0, 60);
+  const stroke = b.length, end = b.pos.slice();
+  run(0, 300);
+  const drift = Math.hypot(...b.pos.map((x, k) => x - end[k]));
+  for (let i = 0; i <= 60; i++) run(0, 1, 10 + i); // a 60° turn, still in place
+  const turned = b.length - stroke;
+  const ok = still < 0.01 && Math.abs(stroke - 0.32) < 0.03 && Math.abs(end[0] - 0.315) < 0.02 && drift < 0.005 && turned > 0.25;
+  console.log(`\n# freehand pencil${sign < 0 ? ' (iPhone signs)' : ''}: still ${(still * 100).toFixed(1)} cm, stroke ${(stroke * 100).toFixed(1)} cm (true 32), still after ${(drift * 100).toFixed(1)} cm, 60° turn ${(turned * 100).toFixed(0)} cm → ${ok ? 'OK' : 'FAIL'}`);
   if (!ok) failed++;
 }
 process.exit(failed ? 1 : 0);

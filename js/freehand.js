@@ -11,10 +11,9 @@ import { keepAwake } from './sensors.js';
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
 const FOV_LONG = 65;      // degrees across the long side of a phone's main camera (typical)
-const RADIUS = 0.045;     // m, pipe
-const JOINT = 0.075;      // m, ball joint
+const RADIUS = 0.018;     // m: a pencil line you can see as a pipe from 30 cm
 const CHUNK = 48;         // points per tube mesh (finished chunks are never rebuilt)
-const PALETTE = [0xd8433a, 0xf0b43a, 0x3aa7e0, 0x4fbf6a, 0xa36be0, 0xe8e2d6];
+const COLOR = 0xd8433a;   // one glossy red
 
 // ---------------- 3D ----------------
 const canvas = $('gl');
@@ -23,7 +22,7 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setClearColor(0x000000, 0);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(60, 1, 0.3, 200); // near: walking through a pipe cuts it open instead of filling the screen
+const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 100); // the pencil's tip is 30 cm away: nothing near may be cut off
 scene.add(new THREE.HemisphereLight(0xffffff, 0x404040, 1.1));
 const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.position.set(2, 5, 3);
@@ -52,20 +51,18 @@ function studioEnvironment() {
   return tex;
 }
 
-/** Draws the first `count` points of a pipe: tube chunks per run, ball joints at run ends. */
+/**
+ * Draws the first `count` points as one continuous pipe: tube chunks whose
+ * ends share the curve's tangent (each chunk is cut from a curve through its
+ * neighbours' points too), and rounded ends of the pipe's own radius.
+ */
 class PipeView {
   constructor() {
     this.group = new THREE.Group();
     scene.add(this.group);
     this.meshes = new Map(); // key -> { mesh, end }
-    this.mats = [];
-    this.ball = new THREE.SphereGeometry(1, 20, 14);
-  }
-
-  mat(run) {
-    return (this.mats[run % PALETTE.length] ||= new THREE.MeshPhysicalMaterial({
-      color: PALETTE[run % PALETTE.length], metalness: 0.1, roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.08, envMapIntensity: 1.2,
-    }));
+    this.mat = new THREE.MeshPhysicalMaterial({ color: COLOR, metalness: 0.1, roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.08, envMapIntensity: 1.2, side: THREE.DoubleSide });
+    this.capGeo = new THREE.SphereGeometry(RADIUS, 16, 12); // as many sides as the tube: no seam where they meet
   }
 
   clear() {
@@ -75,7 +72,7 @@ class PipeView {
 
   drop(mesh) {
     this.group.remove(mesh);
-    if (mesh.geometry !== this.ball) mesh.geometry.dispose();
+    if (mesh.geometry !== this.capGeo) mesh.geometry.dispose();
   }
 
   put(key, end, make) {
@@ -88,36 +85,42 @@ class PipeView {
     return mesh;
   }
 
+  /** Points from index `from` on were moved (a stroke's correction): rebuild what shows them. */
+  invalidate(from) {
+    for (const [key, v] of this.meshes) if (parseInt(v.end, 10) >= from - 1) { this.drop(v.mesh); this.meshes.delete(key); }
+  }
+
   sync(points, count) {
     const want = new Set();
-    let i = 0;
-    while (i < count) {
-      const run = points[i].run, start = i;
-      while (i < count && points[i].run === run) i++;
-      const n = i - start;
-      // joints at both ends of the visible run
-      for (const [k, idx] of [['s', start], ['e', i - 1]]) {
-        const key = `j${run}${k}`;
-        want.add(key);
-        const m = this.put(key, idx, () => { const b = new THREE.Mesh(this.ball, this.mat(run)); b.scale.setScalar(JOINT); return b; });
-        m.position.set(...points[idx].p);
-      }
-      if (n < 2) continue;
-      for (let c = 0; c * CHUNK < n - 1; c++) {
-        const a = start + c * CHUNK, b = Math.min(start + (c + 1) * CHUNK, i - 1);
-        const key = `t${run}:${c}`;
-        want.add(key);
-        this.put(key, b, () => {
-          const pts = points.slice(a, b + 1).map((x) => new THREE.Vector3(...x.p));
-          const curve = pts.length > 2 ? new THREE.CatmullRomCurve3(pts, false, 'centripetal') : new THREE.LineCurve3(pts[0], pts[1]);
-          return new THREE.Mesh(new THREE.TubeGeometry(curve, Math.max(2, (pts.length - 1) * 2), RADIUS, 14, false), this.mat(run));
-        });
-      }
+    for (const [key, idx] of [['cap0', 0], ['cap1', count - 1]]) {
+      if (count < 1) break;
+      want.add(key);
+      const m = this.put(key, key === 'cap0' ? 0 : idx, () => new THREE.Mesh(this.capGeo, this.mat));
+      m.position.set(...points[idx].p);
+    }
+    for (let c = 0; c * CHUNK < count - 1; c++) {
+      const a = c * CHUNK, b = Math.min((c + 1) * CHUNK, count - 1);
+      const key = `t${c}`;
+      want.add(key);
+      const lo = Math.max(a - 1, 0), hi = Math.min(b + 1, count - 1);
+      this.put(key, `${b}:${hi}`, () => { // rebuilt once more when the point past its end arrives
+        // the curve runs one point past each end, so neighbouring chunks meet with the same tangent
+        const pts = points.slice(lo, hi + 1).map((x) => new THREE.Vector3(...x.p));
+        if (pts.length < 2) return new THREE.Group();
+        const full = pts.length > 2 ? new THREE.CatmullRomCurve3(pts, false, 'centripetal') : new THREE.LineCurve3(pts[0], pts[1]);
+        const n = pts.length - 1, u0 = (a - lo) / n, u1 = (b - lo) / n;
+        const part = new THREE.Curve();
+        part.getPoint = (u, out = new THREE.Vector3()) => full.getPoint(u0 + (u1 - u0) * u, out);
+        return new THREE.Mesh(new THREE.TubeGeometry(part, Math.max(2, (b - a) * 2), RADIUS, 16, false), this.mat);
+      });
     }
     for (const [key, { mesh }] of this.meshes) if (!want.has(key)) { this.drop(mesh); this.meshes.delete(key); }
   }
 }
 const pipes = new PipeView();
+// for poking at it from the console: moleFreehand.freeCamera = true, then move moleFreehand.camera
+const debug = { freeCamera: false, camera, get builder() { return builder; } };
+window.moleFreehand = debug;
 
 /** Field of view of the camera picture as shown (object-fit: cover crops it). */
 function fitCamera() {
@@ -152,9 +155,9 @@ function onOrientation(e) {
   feed(['o', performance.now(), r2(e.alpha), r2(e.beta), r2(e.gamma), screenAngle()]);
 }
 function onMotion(e) {
-  const a = e.acceleration;
+  const a = e.acceleration, g = e.accelerationIncludingGravity;
   if (!a || a.x == null) return;
-  feed(['m', performance.now(), r2(a.x), r2(a.y), r2(a.z)]);
+  feed(['m', performance.now(), r2(a.x), r2(a.y), r2(a.z), r2(g?.x), r2(g?.y), r2(g?.z)]);
 }
 function feed(s) {
   if (mode !== 'live' || !builder) return;
@@ -189,8 +192,8 @@ async function refreshClips() {
   $('clips').innerHTML = '';
   for (const c of list) {
     const li = document.createElement('li');
-    const meta = buildRecording(c.samples);
-    li.innerHTML = `<span class="num">${new Date(c.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${fmtTime(c.durationMs / 1000)} · ${meta.length.toFixed(1)} m${c.video ? '' : ' · no video'}</span><div><button data-play>Play</button><button data-del aria-label="Delete clip">Delete</button></div>`;
+    const meta = buildRecording(c.samples, { userAgent: c.ua });
+    li.innerHTML = `<span class="num">${new Date(c.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${fmtTime(c.durationMs / 1000)} · ${meta.length.toFixed(2)} m${c.video ? '' : ' · no video'}</span><div><button data-play>Play</button><button data-del aria-label="Delete clip">Delete</button></div>`;
     li.querySelector('[data-play]').addEventListener('click', () => enterPlay(c));
     li.querySelector('[data-del]').addEventListener('click', async () => { await store.deleteClip(c.id); refreshClips(); });
     $('clips').appendChild(li);
@@ -269,7 +272,7 @@ function stopRecording() {
   $('hud-state').className = 'chip num';
   r.onstop = async () => {
     const blob = r.fake ? null : new Blob(recChunks, { type: r.mimeType || recMime || 'video/mp4' });
-    const c = { id: Date.now(), at: new Date().toISOString(), mime: blob?.type || null, video: blob, samples: samples || [], durationMs, fovLong: FOV_LONG };
+    const c = { id: Date.now(), version: 2, at: new Date().toISOString(), ua: navigator.userAgent, mime: blob?.type || null, video: blob, samples: samples || [], durationMs, fovLong: FOV_LONG };
     try {
       await store.saveClip(c);
       toast(`Saved: ${fmtTime(durationMs / 1000)}${blob ? `, ${(blob.size / 1e6).toFixed(1)} MB` : ' (movements only)'}. Play it from the start screen.`, 4000);
@@ -289,7 +292,7 @@ function enterPlay(c) {
   $('stage').hidden = false;
   $('bar-live').hidden = true;
   $('bar-play').hidden = false;
-  builder = buildRecording(c.samples);
+  builder = buildRecording(c.samples, { userAgent: c.ua });
   pipes.clear();
   playT = 0;
   video.srcObject = null;
@@ -341,7 +344,7 @@ function frame(now) {
       count = builder.points.length;
       const recT = recSamples ? (now - recStart) / 1000 : null;
       $('hud-state').textContent = recT != null ? `REC ${fmtTime(recT)}` : 'Ready';
-      $('hud-info').textContent = `${builder.length.toFixed(1)} m · ${builder.v < 0.05 ? 'still' : `walking ${builder.v.toFixed(1)} m/s`}`;
+      $('hud-info').textContent = `${builder.length.toFixed(2)} m · ${builder.moving ? 'drawing' : 'still'}`;
     } else {
       if (playing && !clipUrl) { playT += dt * 1000; if (playT >= clip.durationMs) { playT = clip.durationMs; setPlaying(false); } }
       const t = Math.min(clipT(), clip.durationMs);
@@ -350,12 +353,13 @@ function frame(now) {
       $('play-time').textContent = fmtTime(t / 1000);
       if (document.activeElement !== $('scrub')) $('scrub').value = Math.round((t / Math.max(clip.durationMs, 1)) * 1000);
       const shown = count ? builder.points[count - 1] : null;
-      $('hud-info').textContent = `${shown ? lengthUpTo(count).toFixed(1) : '0.0'} m`;
+      $('hud-info').textContent = `${shown ? lengthUpTo(count).toFixed(2) : '0.00'} m`;
     }
-    if (pose) {
+    if (pose && !debug.freeCamera) {
       camera.quaternion.set(...pose.q);
       camera.position.set(...pose.pos);
     }
+    if (builder.dirtyFrom !== Infinity) { pipes.invalidate(builder.dirtyFrom); builder.dirtyFrom = Infinity; }
     pipes.sync(builder.points, count);
     renderer.render(scene, camera);
   }
