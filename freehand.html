@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0b0f12">
+  <title>Mole Freehand</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <style>
+    /* Same palette as the metro page (index.html). Full-screen stage: the
+       camera video at the back, the 3D canvas over it, HUD on the edges. */
+    :root {
+      --bg: #0b0f12;
+      --panel: rgba(17, 23, 28, 0.82);
+      --panel-solid: #12181d;
+      --line: #25313a;
+      --fg: #e8edf0;
+      --muted: #8a99a4;
+      --amber: #ffb238;
+      --amber-ink: #1a1306;
+      --go: #4fd08a;
+      --halt: #ff5a4f;
+      --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, "SF Mono", "Roboto Mono", Menlo, monospace;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      background: var(--bg); color: var(--fg); font: 15px/1.5 var(--font);
+      -webkit-tap-highlight-color: transparent; overscroll-behavior: none;
+    }
+    [hidden] { display: none !important; }
+    a { color: var(--amber); }
+    button {
+      font: inherit; color: inherit; border: 1px solid var(--line); background: var(--panel-solid);
+      border-radius: 10px; padding: 10px 14px; cursor: pointer; min-height: 44px;
+    }
+    button:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+    button.primary { background: var(--amber); color: var(--amber-ink); border-color: var(--amber); font-weight: 600; }
+    button.rec { background: var(--halt); border-color: var(--halt); color: #fff; font-weight: 600; }
+    .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+    /* ---- start sheet ---- */
+    #home { min-height: 100%; display: flex; justify-content: center; padding: max(24px, env(safe-area-inset-top)) 16px 32px; }
+    .sheet { width: 100%; max-width: 560px; display: grid; gap: 20px; align-content: start; }
+    .brand { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+    .brand h1 { margin: 0; font-size: 36px; line-height: 1; }
+    .brand h1 span { color: var(--amber); }
+    .brand p { margin: 0; color: var(--muted); }
+    .note { color: var(--muted); margin: 0; }
+    .card { border: 1px solid var(--line); border-radius: 14px; padding: 16px; display: grid; gap: 10px; background: var(--panel-solid); }
+    .card h2, .card h3 { margin: 0; font-size: 17px; }
+    .card ul { margin: 0; padding-left: 20px; color: var(--muted); }
+    .status { font-size: 14px; color: var(--muted); }
+    .status.bad { color: var(--halt); }
+    .status.ok { color: var(--go); }
+    .clips { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+    .clips li { display: flex; gap: 8px; align-items: center; justify-content: space-between; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+    .clips li span { font-size: 14px; overflow-wrap: anywhere; }
+    .clips li div { display: flex; gap: 6px; flex: none; }
+    .clips button { min-height: 38px; padding: 6px 12px; font-size: 14px; }
+
+    /* ---- stage ---- */
+    #stage { position: fixed; inset: 0; background: #000; overflow: hidden; touch-action: none; }
+    #stage video, #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #stage video { object-fit: cover; }
+    .hud { position: absolute; left: 0; right: 0; display: flex; gap: 8px; padding: 12px 16px; pointer-events: none; }
+    .hud > * { pointer-events: auto; }
+    .hud.top { top: 0; padding-top: max(12px, env(safe-area-inset-top)); justify-content: space-between; align-items: flex-start; }
+    .hud.bottom { bottom: 0; padding-bottom: max(16px, env(safe-area-inset-bottom)); justify-content: center; flex-wrap: wrap; }
+    .chip { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; font-size: 14px; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+    .chip.live::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--halt); margin-right: 8px; vertical-align: 1px; animation: blink 1s steps(2) infinite; }
+    @keyframes blink { 50% { opacity: 0.2; } }
+    .hud.bottom button { background: var(--panel); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+    .hud.bottom button.rec { background: var(--halt); border-color: var(--halt); backdrop-filter: none; }
+    .hud.bottom button.primary { background: var(--amber); border-color: var(--amber); backdrop-filter: none; }
+    .hud.bottom button:disabled { opacity: 0.45; }
+    .scrub { flex: 1 1 100%; display: flex; gap: 10px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 6px 12px; }
+    .scrub input { flex: 1; accent-color: var(--amber); }
+    .toast { position: absolute; left: 50%; top: 40%; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; max-width: calc(100% - 32px); text-align: center; }
+  </style>
+</head>
+<body>
+
+<main id="home">
+  <div class="sheet">
+    <header class="brand">
+      <h1>M<span>o</span>le <span>freehand</span></h1>
+      <p>pipes in the room, drawn by the phone's motion</p>
+    </header>
+
+    <section class="card">
+      <h2>How it works</h2>
+      <ul>
+        <li>The camera shows the room; glossy pipes are drawn over it, fixed in place.</li>
+        <li>Turn the phone and the pipe bends where you point. Walk and it stretches; hold still and it waits.</li>
+        <li>Record: the video and the phone's movements are saved in this browser. Play a clip back and the pipes grow again in time with it.</li>
+      </ul>
+      <p class="note">The phone measures its turns well, but not how far it moves: the walking pace is a rough guess from the step bounce.</p>
+      <button id="btn-start" class="primary">Start camera</button>
+      <div class="status" id="start-status"></div>
+    </section>
+
+    <section class="card" id="clips-card" hidden>
+      <h3>Saved clips</h3>
+      <ul class="clips" id="clips"></ul>
+    </section>
+
+    <p class="note"><a href="./">← Back to Mole (metro, tram, bus)</a></p>
+  </div>
+</main>
+
+<section id="stage" hidden>
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+
+  <div class="hud top">
+    <span class="chip num" id="hud-state">Ready</span>
+    <span class="chip num" id="hud-info">0.0 m</span>
+  </div>
+
+  <div class="hud bottom" id="bar-live">
+    <button id="btn-back">Back</button>
+    <button id="btn-clear">Clear</button>
+    <button id="btn-rec" class="rec">Record</button>
+  </div>
+
+  <div class="hud bottom" id="bar-play" hidden>
+    <div class="scrub">
+      <span class="num" id="play-time">0:00</span>
+      <input id="scrub" type="range" min="0" max="1000" step="1" value="0" aria-label="Position in the clip">
+      <span class="num" id="play-dur">0:00</span>
+    </div>
+    <button id="btn-close">Back</button>
+    <button id="btn-play" class="primary">Pause</button>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+</section>
+
+<script type="module" src="js/freehand.js"></script>
+</body>
+</html>

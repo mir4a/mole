@@ -151,6 +151,29 @@ uniformly to the real size (19 m metro car, 31 m tram, 12 m bus by default).
 A file that doesn't load is dropped and the built-in model is used; **Use
 built-in** goes back to it at any time.
 
+## Freehand (experiment)
+
+`freehand.html` (linked from the start screen) is a separate proof of concept.
+The camera picture fills the screen, and glossy pipes are drawn over it, fixed
+in the room, from the phone's sensors (`js/freehand-path.js`):
+
+- **Orientation:** the browser's fused `deviceorientation` sets where the
+  camera looks.
+- **Bends:** the pipe's head stays 1.2 m in front of the camera and 0.3 m
+  below eye level, so turning the phone bends the pipe. A sharp bend starts a
+  new pipe in the next colour, with a ball joint.
+- **Walking:** the phone can't measure how far it moves (double integration
+  drifts by metres in seconds). So the viewer walks along the phone's heading
+  at a pace guessed from the step bounce: the RMS of `devicemotion`
+  acceleration over a second, nothing when held still.
+
+**Record** saves the camera video (MediaRecorder: mp4 on iPhone, webm
+elsewhere) and the sensor samples to IndexedDB. **Play** plays the video and
+rebuilds the pipes from the samples on the video's clock, so seeking works too.
+Without a camera only the movements are recorded and play over black. The
+camera's field of view is assumed (65° across the long side), which is typical
+for a phone's main camera.
+
 ## Run it
 
 It is a static site with no build step. Sensors need HTTPS (or `localhost`).

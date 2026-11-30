@@ -1,0 +1,394 @@
+// Freehand mode (freehand.html): the camera picture with glossy pipes drawn
+// over it from the phone's orientation and motion (js/freehand-path.js).
+// Recording keeps the camera video and the sensor samples in IndexedDB; a
+// replay plays the video and rebuilds the pipes in time with it.
+
+import * as THREE from '../vendor/three.module.min.js';
+import { PipeBuilder, buildRecording } from './freehand-path.js';
+import * as store from './store.js';
+import { keepAwake } from './sensors.js';
+
+const $ = (id) => document.getElementById(id);
+const DEG = Math.PI / 180;
+const FOV_LONG = 65;      // degrees across the long side of a phone's main camera (typical)
+const RADIUS = 0.045;     // m, pipe
+const JOINT = 0.075;      // m, ball joint
+const CHUNK = 48;         // points per tube mesh (finished chunks are never rebuilt)
+const PALETTE = [0xd8433a, 0xf0b43a, 0x3aa7e0, 0x4fbf6a, 0xa36be0, 0xe8e2d6];
+
+// ---------------- 3D ----------------
+const canvas = $('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, 1, 0.3, 200); // near: walking through a pipe cuts it open instead of filling the screen
+scene.add(new THREE.HemisphereLight(0xffffff, 0x404040, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(2, 5, 3);
+scene.add(sun);
+scene.environment = studioEnvironment(); // reflections make the pipes glossy
+
+/** A small generated studio (bright panels in a grey room) for reflections. */
+function studioEnvironment() {
+  const s = new THREE.Scene();
+  s.add(new THREE.Mesh(new THREE.BoxGeometry(10, 6, 10), new THREE.MeshBasicMaterial({ color: 0x3a3f45, side: THREE.BackSide })));
+  // [width, height, position, rotation, colour]: ceiling, two walls, the far end
+  for (const [w, h, pos, rot, c] of [
+    [6, 3, [0, 2.95, 0], [Math.PI / 2, 0, 0], 0xffffff],
+    [3, 3, [-4.95, 1, 0], [0, Math.PI / 2, 0], 0xffe2b0],
+    [2, 2, [4.95, 0.5, 1], [0, -Math.PI / 2, 0], 0xb0d8ff],
+    [3, 1.5, [0, 1, -4.95], [0, 0, 0], 0xffffff],
+  ]) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide }));
+    m.position.set(...pos);
+    m.rotation.set(...rot);
+    s.add(m);
+  }
+  const pm = new THREE.PMREMGenerator(renderer);
+  const tex = pm.fromScene(s, 0.02).texture;
+  pm.dispose();
+  return tex;
+}
+
+/** Draws the first `count` points of a pipe: tube chunks per run, ball joints at run ends. */
+class PipeView {
+  constructor() {
+    this.group = new THREE.Group();
+    scene.add(this.group);
+    this.meshes = new Map(); // key -> { mesh, end }
+    this.mats = [];
+    this.ball = new THREE.SphereGeometry(1, 20, 14);
+  }
+
+  mat(run) {
+    return (this.mats[run % PALETTE.length] ||= new THREE.MeshPhysicalMaterial({
+      color: PALETTE[run % PALETTE.length], metalness: 0.1, roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.08, envMapIntensity: 1.2,
+    }));
+  }
+
+  clear() {
+    for (const { mesh } of this.meshes.values()) this.drop(mesh);
+    this.meshes.clear();
+  }
+
+  drop(mesh) {
+    this.group.remove(mesh);
+    if (mesh.geometry !== this.ball) mesh.geometry.dispose();
+  }
+
+  put(key, end, make) {
+    const old = this.meshes.get(key);
+    if (old && old.end === end) return old.mesh;
+    if (old) this.drop(old.mesh);
+    const mesh = make();
+    this.group.add(mesh);
+    this.meshes.set(key, { mesh, end });
+    return mesh;
+  }
+
+  sync(points, count) {
+    const want = new Set();
+    let i = 0;
+    while (i < count) {
+      const run = points[i].run, start = i;
+      while (i < count && points[i].run === run) i++;
+      const n = i - start;
+      // joints at both ends of the visible run
+      for (const [k, idx] of [['s', start], ['e', i - 1]]) {
+        const key = `j${run}${k}`;
+        want.add(key);
+        const m = this.put(key, idx, () => { const b = new THREE.Mesh(this.ball, this.mat(run)); b.scale.setScalar(JOINT); return b; });
+        m.position.set(...points[idx].p);
+      }
+      if (n < 2) continue;
+      for (let c = 0; c * CHUNK < n - 1; c++) {
+        const a = start + c * CHUNK, b = Math.min(start + (c + 1) * CHUNK, i - 1);
+        const key = `t${run}:${c}`;
+        want.add(key);
+        this.put(key, b, () => {
+          const pts = points.slice(a, b + 1).map((x) => new THREE.Vector3(...x.p));
+          const curve = pts.length > 2 ? new THREE.CatmullRomCurve3(pts, false, 'centripetal') : new THREE.LineCurve3(pts[0], pts[1]);
+          return new THREE.Mesh(new THREE.TubeGeometry(curve, Math.max(2, (pts.length - 1) * 2), RADIUS, 14, false), this.mat(run));
+        });
+      }
+    }
+    for (const [key, { mesh }] of this.meshes) if (!want.has(key)) { this.drop(mesh); this.meshes.delete(key); }
+  }
+}
+const pipes = new PipeView();
+
+/** Field of view of the camera picture as shown (object-fit: cover crops it). */
+function fitCamera() {
+  const W = canvas.clientWidth || window.innerWidth, H = canvas.clientHeight || window.innerHeight;
+  renderer.setSize(W, H, false);
+  const vw = video.videoWidth || (W < H ? 9 : 16), vh = video.videoHeight || (W < H ? 16 : 9);
+  const tl = Math.tan((FOV_LONG * DEG) / 2);
+  const th = vh >= vw ? tl : (tl * vh) / vw; // half-height tangent of the full frame
+  const sc = Math.max(W / vw, H / vh);
+  camera.fov = (2 * Math.atan(th * (H / (vh * sc)))) / DEG;
+  camera.aspect = W / H;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', fitCamera);
+
+// ---------------- state ----------------
+const video = $('video');
+let mode = 'home';        // home | live | play
+let stream = null;        // camera
+let builder = null;       // the pipe on screen
+let wake = null;
+let recorder = null, recChunks = [], recStart = 0, recSamples = null, recMime = '';
+let clip = null, clipUrl = null, playT = 0, playing = false, lastFrame = performance.now();
+let sawOrientation = false;
+
+const screenAngle = () => screen.orientation?.angle ?? window.orientation ?? 0;
+const r2 = (x) => (x == null ? null : Math.round(x * 100) / 100);
+
+function onOrientation(e) {
+  if (e.alpha == null) return;
+  sawOrientation = true;
+  feed(['o', performance.now(), r2(e.alpha), r2(e.beta), r2(e.gamma), screenAngle()]);
+}
+function onMotion(e) {
+  const a = e.acceleration;
+  if (!a || a.x == null) return;
+  feed(['m', performance.now(), r2(a.x), r2(a.y), r2(a.z)]);
+}
+function feed(s) {
+  if (mode !== 'live' || !builder) return;
+  if (recSamples) {
+    s[1] = Math.round((s[1] - recStart) * 10) / 10; // ms since the recording started (= video time)
+    recSamples.push(s);
+  }
+  builder.push(s);
+}
+
+// ---------------- home ----------------
+$('btn-start').addEventListener('click', async () => {
+  const st = $('start-status');
+  // iOS asks for motion and orientation from this tap; ask both at once
+  const asks = [];
+  if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') asks.push(DeviceMotionEvent.requestPermission().catch(() => 'denied'));
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') asks.push(DeviceOrientationEvent.requestPermission().catch(() => 'denied'));
+  const res = await Promise.all(asks);
+  if (res.includes('denied')) { setStatus(st, 'Motion access was refused. Allow it in the browser settings and reload.', 'bad'); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+  } catch {
+    stream = null;
+    toast('No camera (refused or missing): pipes are drawn on black, and only the movements are recorded.', 6000);
+  }
+  enterLive();
+});
+
+async function refreshClips() {
+  const list = await store.listClips();
+  $('clips-card').hidden = !list.length;
+  $('clips').innerHTML = '';
+  for (const c of list) {
+    const li = document.createElement('li');
+    const meta = buildRecording(c.samples);
+    li.innerHTML = `<span class="num">${new Date(c.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${fmtTime(c.durationMs / 1000)} · ${meta.length.toFixed(1)} m${c.video ? '' : ' · no video'}</span><div><button data-play>Play</button><button data-del aria-label="Delete clip">Delete</button></div>`;
+    li.querySelector('[data-play]').addEventListener('click', () => enterPlay(c));
+    li.querySelector('[data-del]').addEventListener('click', async () => { await store.deleteClip(c.id); refreshClips(); });
+    $('clips').appendChild(li);
+  }
+}
+
+// ---------------- live ----------------
+function enterLive() {
+  mode = 'live';
+  $('home').hidden = true;
+  $('stage').hidden = false;
+  $('bar-live').hidden = false;
+  $('bar-play').hidden = true;
+  video.removeAttribute('src');
+  video.srcObject = stream;
+  video.play().catch(() => {});
+  video.onloadedmetadata = fitCamera;
+  fitCamera();
+  builder = new PipeBuilder();
+  pipes.clear();
+  wake = keepAwake();
+  window.addEventListener('deviceorientation', onOrientation);
+  window.addEventListener('devicemotion', onMotion);
+  sawOrientation = false;
+  setTimeout(() => { if (mode === 'live' && !sawOrientation) toast('No orientation sensor here: open this page on a phone.', 6000); }, 1500);
+  $('hud-state').textContent = 'Ready';
+  $('hud-state').className = 'chip num';
+}
+
+function leaveLive() {
+  if (recorder) stopRecording();
+  window.removeEventListener('deviceorientation', onOrientation);
+  window.removeEventListener('devicemotion', onMotion);
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = null;
+  wake?.release(); wake = null;
+  video.srcObject = null;
+  goHome();
+}
+
+$('btn-back').addEventListener('click', leaveLive);
+$('btn-clear').addEventListener('click', () => { if (!recorder) { builder = new PipeBuilder(); pipes.clear(); } });
+$('btn-rec').addEventListener('click', () => (recorder ? stopRecording() : startRecording()));
+
+function startRecording() {
+  recChunks = [];
+  recMime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+    .find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
+  const begin = () => {
+    recStart = performance.now();
+    recSamples = [];
+    builder = new PipeBuilder(); // the replay rebuilds from these samples, so start from scratch
+    pipes.clear();
+    $('btn-rec').textContent = 'Stop';
+    $('btn-clear').disabled = $('btn-back').disabled = true;
+    $('hud-state').className = 'chip num live';
+  };
+  if (stream && window.MediaRecorder) {
+    try {
+      recorder = new MediaRecorder(stream, recMime ? { mimeType: recMime, videoBitsPerSecond: 2_500_000 } : undefined);
+    } catch { recorder = new MediaRecorder(stream); }
+    recorder.ondataavailable = (e) => { if (e.data?.size) recChunks.push(e.data); };
+    recorder.onstart = begin;
+    recorder.start(1000);
+  } else {
+    recorder = { stop() { this.onstop?.(); }, state: 'recording', fake: true }; // movements only
+    begin();
+  }
+}
+
+function stopRecording() {
+  const r = recorder, samples = recSamples, durationMs = performance.now() - recStart;
+  recorder = null; recSamples = null;
+  $('btn-rec').textContent = 'Record';
+  $('btn-clear').disabled = $('btn-back').disabled = false;
+  $('hud-state').className = 'chip num';
+  r.onstop = async () => {
+    const blob = r.fake ? null : new Blob(recChunks, { type: r.mimeType || recMime || 'video/mp4' });
+    const c = { id: Date.now(), at: new Date().toISOString(), mime: blob?.type || null, video: blob, samples: samples || [], durationMs, fovLong: FOV_LONG };
+    try {
+      await store.saveClip(c);
+      toast(`Saved: ${fmtTime(durationMs / 1000)}${blob ? `, ${(blob.size / 1e6).toFixed(1)} MB` : ' (movements only)'}. Play it from the start screen.`, 4000);
+    } catch {
+      toast("Couldn't save the clip: the browser's storage is full or blocked.", 6000);
+    }
+    refreshClips();
+  };
+  if (r.state !== 'inactive') r.stop(); else r.onstop();
+}
+
+// ---------------- playback ----------------
+function enterPlay(c) {
+  mode = 'play';
+  clip = c;
+  $('home').hidden = true;
+  $('stage').hidden = false;
+  $('bar-live').hidden = true;
+  $('bar-play').hidden = false;
+  builder = buildRecording(c.samples);
+  pipes.clear();
+  playT = 0;
+  video.srcObject = null;
+  if (clipUrl) URL.revokeObjectURL(clipUrl);
+  clipUrl = c.video ? URL.createObjectURL(c.video) : null;
+  if (clipUrl) { video.src = clipUrl; video.onloadedmetadata = fitCamera; } else video.removeAttribute('src');
+  fitCamera();
+  $('play-dur').textContent = fmtTime(c.durationMs / 1000);
+  $('hud-state').textContent = 'Replay';
+  $('hud-state').className = 'chip num';
+  setPlaying(true);
+}
+
+function setPlaying(on) {
+  playing = on;
+  $('btn-play').textContent = on ? 'Pause' : 'Play';
+  if (!clipUrl) return;
+  if (on) { if (clipT() >= clip.durationMs - 50) video.currentTime = 0; video.play().catch(() => setPlaying(false)); } else video.pause();
+}
+
+/** Clip time in ms: the video's clock when there is a video. */
+function clipT() { return clipUrl ? video.currentTime * 1000 : playT; }
+
+$('btn-play').addEventListener('click', () => setPlaying(!playing));
+$('btn-close').addEventListener('click', () => { setPlaying(false); video.removeAttribute('src'); video.load(); goHome(); });
+$('scrub').addEventListener('input', () => {
+  const t = ($('scrub').value / 1000) * clip.durationMs;
+  if (clipUrl) video.currentTime = t / 1000; else playT = t;
+});
+video.addEventListener('ended', () => { if (mode === 'play') setPlaying(false); });
+
+function goHome() {
+  mode = 'home';
+  $('stage').hidden = true;
+  $('home').hidden = false;
+  pipes.clear();
+  builder = null;
+  refreshClips();
+}
+
+// ---------------- frame loop ----------------
+function frame(now) {
+  const dt = Math.min((now - lastFrame) / 1000, 0.25);
+  lastFrame = now;
+  if (mode !== 'home' && builder) {
+    let pose, count;
+    if (mode === 'live') {
+      pose = builder.q ? { q: builder.q, pos: builder.pos } : null;
+      count = builder.points.length;
+      const recT = recSamples ? (now - recStart) / 1000 : null;
+      $('hud-state').textContent = recT != null ? `REC ${fmtTime(recT)}` : 'Ready';
+      $('hud-info').textContent = `${builder.length.toFixed(1)} m · ${builder.v < 0.05 ? 'still' : `walking ${builder.v.toFixed(1)} m/s`}`;
+    } else {
+      if (playing && !clipUrl) { playT += dt * 1000; if (playT >= clip.durationMs) { playT = clip.durationMs; setPlaying(false); } }
+      const t = Math.min(clipT(), clip.durationMs);
+      pose = builder.poseAt(t);
+      count = builder.countAt(t);
+      $('play-time').textContent = fmtTime(t / 1000);
+      if (document.activeElement !== $('scrub')) $('scrub').value = Math.round((t / Math.max(clip.durationMs, 1)) * 1000);
+      const shown = count ? builder.points[count - 1] : null;
+      $('hud-info').textContent = `${shown ? lengthUpTo(count).toFixed(1) : '0.0'} m`;
+    }
+    if (pose) {
+      camera.quaternion.set(...pose.q);
+      camera.position.set(...pose.pos);
+    }
+    pipes.sync(builder.points, count);
+    renderer.render(scene, camera);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+let lenCache = { pts: null, acc: [] };
+/** Pipe length (m) of the first n points (joint duplicates add nothing). */
+function lengthUpTo(n) {
+  const pts = builder.points;
+  if (lenCache.pts !== pts) lenCache = { pts, acc: [0] };
+  const acc = lenCache.acc;
+  for (let i = acc.length; i < pts.length; i++) {
+    const a = pts[i - 1].p, b = pts[i].p;
+    acc.push(acc[i - 1] + Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]));
+  }
+  return acc[Math.max(n - 1, 0)] ?? 0;
+}
+
+// ---------------- bits ----------------
+function fmtTime(s) {
+  s = Math.max(0, Math.round(s));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+function setStatus(el, text, cls = '') { el.textContent = text; el.className = 'status ' + cls; }
+let toastTimer = 0;
+function toast(text, ms = 3000) {
+  const el = $('toast');
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, ms);
+}
+
+refreshClips();

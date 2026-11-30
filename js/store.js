@@ -1,7 +1,7 @@
 // Rides are saved to IndexedDB in chunks while recording, so a crashed or
 // reloaded tab does not lose the data.
 
-const DB = 'mole', VER = 2;
+const DB = 'mole', VER = 3;
 let dbp = null;
 
 function open() {
@@ -17,6 +17,8 @@ function open() {
       }
       // v2: vehicle models the user loaded ({ vehicle, blob, name, front, length })
       if (!db.objectStoreNames.contains('models')) db.createObjectStore('models', { keyPath: 'vehicle' });
+      // v3: freehand clips ({ id, at, mime, video: Blob, samples, durationMs, fovLong })
+      if (!db.objectStoreNames.contains('clips')) db.createObjectStore('clips', { keyPath: 'id' });
     };
     rq.onsuccess = () => res(rq.result);
     rq.onerror = () => rej(rq.error);
@@ -111,4 +113,25 @@ export async function listModels() {
 
 export async function deleteModel(vehicle) {
   try { await tx(['models'], 'readwrite', (t) => t.objectStore('models').delete(vehicle)); } catch {}
+}
+
+// ---------- freehand clips (camera video + sensor samples) ----------
+
+export async function saveClip(clip) {
+  await tx(['clips'], 'readwrite', (t) => t.objectStore('clips').put(clip));
+}
+
+export async function listClips() {
+  try {
+    const db = await open();
+    return await new Promise((res) => {
+      const rq = db.transaction('clips').objectStore('clips').getAll();
+      rq.onsuccess = () => res(rq.result.sort((a, b) => b.id - a.id));
+      rq.onerror = () => res([]);
+    });
+  } catch { return []; }
+}
+
+export async function deleteClip(id) {
+  try { await tx(['clips'], 'readwrite', (t) => t.objectStore('clips').delete(id)); } catch {}
 }

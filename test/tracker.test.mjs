@@ -9,6 +9,7 @@ const BUS_OPTS = VEHICLES.bus.demo, TRAM_OPTS = VEHICLES.tram.demo;
 import { analyzeSensorCheck } from '../js/sensorcheck.js';
 import { replayRecording, createFeeder } from '../js/tracker.js';
 import { gpsReference, gpsDistance } from '../js/gps.js';
+import { PipeBuilder } from '../js/freehand-path.js';
 
 const cases = [
   { name: 'phone leaning on window, spec gyro', opts: {} },
@@ -163,6 +164,27 @@ for (const [name, o] of [['turn 110°', {}], ['iPhone, turn -70°', { gyroMap: '
   const names = r?.labels.map((l) => l.name ?? l.kind);
   const ok = names?.[0] === 'Jinonice' && names?.[6] === 'Můstek' && names?.[7] === 'Muzeum' && names?.at(-1) === 'Florenc' && r.transfers.map((t) => t.to.line).join('') === 'AC';
   console.log(`\n# stations without a start: ${names?.join(' > ')} → ${ok ? 'OK' : 'FAIL'}`);
+  if (!ok) failed++;
+}
+// Freehand: a phone held still draws nothing, walking stretches the pipe
+// forward, a sharp flick starts a new pipe (ball joint), a slow turn doesn't.
+// (From rest a flick just starts the pipe: it has no direction to break yet.)
+{
+  const run = (secs, f) => {
+    const b = new PipeBuilder();
+    for (let i = 0, t = 0; i < secs * 60; i++, t += 1000 / 60) {
+      const { alpha = 0, beta = 90, a = 0.05 * Math.sin(i) } = f(t / 1000);
+      b.push(['m', t, a * 0.3, a, a * 0.4]);
+      b.push(['o', t, alpha, beta, 0, 0]);
+    }
+    return b;
+  };
+  const still = run(10, () => ({}));
+  const walk = run(10, (t) => ({ a: t > 1 ? 2.2 * Math.sin(t * 2 * Math.PI * 1.8) : 0 }));
+  const slow = run(10, (t) => ({ alpha: t * 9 }));
+  const flick = run(5, (t) => ({ alpha: t < 3 ? 0 : 70, a: 2.2 * Math.sin(t * 2 * Math.PI * 1.8) })); // walking, then a flick
+  const ok = still.length < 0.05 && walk.length > 5 && walk.length < 25 && slow.run === 0 && flick.run >= 1;
+  console.log(`\n# freehand: still ${still.length.toFixed(2)} m, walking 10 s ${walk.length.toFixed(1)} m, slow turn ${slow.run + 1} pipe, flick ${flick.run + 1} pipes → ${ok ? 'OK' : 'FAIL'}`);
   if (!ok) failed++;
 }
 process.exit(failed ? 1 : 0);
