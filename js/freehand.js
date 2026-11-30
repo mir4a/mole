@@ -4,6 +4,7 @@
 // replay plays the video and rebuilds the pipes in time with it.
 
 import * as THREE from '../vendor/three.module.min.js';
+import { OrbitControls } from '../vendor/OrbitControls.js';
 import { PipeBuilder, buildRecording } from './freehand-path.js';
 import * as store from './store.js';
 import { keepAwake } from './sensors.js';
@@ -13,7 +14,7 @@ const DEG = Math.PI / 180;
 const FOV_LONG = 65;      // degrees across the long side of a phone's main camera (typical)
 const RADIUS = 0.018;     // m: a pencil line you can see as a pipe from 30 cm
 const CHUNK = 48;         // points per tube mesh (finished chunks are never rebuilt)
-const COLOR = 0xd8433a;   // one glossy red
+const GLASS = 0xcfeeff;   // a faint cold tint
 
 // ---------------- 3D ----------------
 const canvas = $('gl');
@@ -52,6 +53,51 @@ function studioEnvironment() {
 }
 
 /**
+ * Glass over the camera picture. The camera video is fed into WebGL as a
+ * texture, and the glass shows it bent along the tube's surface normal
+ * (screen-space refraction, as games do it): a little across the middle, more
+ * towards the edges, where light crosses more glass. On top come the studio
+ * reflections and their highlights. The texture is mapped exactly as the
+ * <video> under the canvas is cropped (object-fit: cover), so unbent parts
+ * line up with the picture. Without a camera picture the glass is plain
+ * transparency instead: almost clear facing the camera, denser at the edges.
+ */
+const glassU = {
+  uVideo: { value: new THREE.VideoTexture(document.getElementById('video')) },
+  uHasVideo: { value: 0 },
+  uRes: { value: new THREE.Vector2(1, 1) },   // drawing buffer, px
+  uCover: { value: new THREE.Vector2(1, 1) }, // screen uv -> video uv scale (cover crop)
+  uRefract: { value: 0.035 },                 // bend, in screen fractions
+};
+glassU.uVideo.value.colorSpace = THREE.NoColorSpace; // sampled as stored (sRGB), like gl_FragColor at that point
+
+function glassMaterial() {
+  const m = new THREE.MeshPhysicalMaterial({
+    color: GLASS, metalness: 0, roughness: 0.04, clearcoat: 1, clearcoatRoughness: 0.03,
+    envMapIntensity: 1.6, transparent: true,
+  });
+  m.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, glassU);
+    sh.fragmentShader = 'uniform sampler2D uVideo;\nuniform float uHasVideo;\nuniform vec2 uRes;\nuniform vec2 uCover;\nuniform float uRefract;\n' +
+      sh.fragmentShader.replace('#include <dithering_fragment>', `#include <dithering_fragment>
+      vec3 nv = normalize(vNormal);
+      float facing = abs(dot(nv, normalize(vViewPosition)));
+      float rim = pow(1.0 - facing, 2.5);
+      float shine = clamp((max(max(gl_FragColor.r, gl_FragColor.g), gl_FragColor.b) - 0.75) * 3.0, 0.0, 1.0);
+      if (uHasVideo > 0.5) {
+        vec2 suv = gl_FragCoord.xy / uRes - nv.xy * uRefract * (0.35 + 1.5 * rim);
+        vec3 bg = texture2D(uVideo, clamp((suv - 0.5) * uCover + 0.5, 0.0, 1.0)).rgb;
+        vec3 col = bg * vec3(0.9, 0.96, 1.0);
+        col = mix(col, gl_FragColor.rgb, 0.55 * rim);
+        gl_FragColor = vec4(col + shine * 0.5, 1.0);
+      } else {
+        gl_FragColor.a = max(mix(0.1, 0.8, rim), shine);
+      }`);
+  };
+  return m;
+}
+
+/**
  * Draws the first `count` points as one continuous pipe. The tube is built
  * here rather than with TubeGeometry: its cross-section is carried from point
  * to point by parallel transport over the whole pipe, so it never twists or
@@ -59,13 +105,15 @@ function studioEnvironment() {
  * tight bend folds the tube, the inside doesn't show as dark patches.
  */
 const SIDES = 16;
+const UP = new THREE.Vector3(0, 1, 0);
 class PipeView {
   constructor() {
     this.group = new THREE.Group();
     scene.add(this.group);
     this.meshes = new Map(); // key -> { mesh, end }
-    this.mat = new THREE.MeshPhysicalMaterial({ color: COLOR, metalness: 0.1, roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.08, envMapIntensity: 1.2 });
-    this.capGeo = new THREE.SphereGeometry(RADIUS, SIDES, 12);
+    this.mat = glassMaterial();
+    // a half sphere closing each end, turned outwards (a whole one would show through the glass)
+    this.capGeo = new THREE.SphereGeometry(RADIUS, SIDES, 8, 0, Math.PI * 2, 0, Math.PI / 2);
     this.frames = [];        // per point: { t: tangent, n: normal }
     this.framesFor = null;   // the points array they belong to
   }
@@ -156,6 +204,8 @@ class PipeView {
       want.add(key);
       const m = this.put(key, key === 'cap0' ? 0 : idx, () => new THREE.Mesh(this.capGeo, this.mat));
       m.position.set(...points[idx].p);
+      const t = this.frames[idx]?.t ?? [0, 0, -1], out = key === 'cap0' ? t.map((x) => -x) : t;
+      m.quaternion.setFromUnitVectors(UP, new THREE.Vector3(...out));
     }
     for (let c = 0; c * CHUNK < count - 1; c++) {
       const a = c * CHUNK, b = Math.min((c + 1) * CHUNK, count - 1);
@@ -190,10 +240,72 @@ function fitCamera() {
   const th = vh >= vw ? tl : (tl * vh) / vw; // half-height tangent of the full frame
   const sc = Math.max(W / vw, H / vh);
   camera.fov = (2 * Math.atan(th * (H / (vh * sc)))) / DEG;
+  glassU.uCover.value.set(W / (vw * sc), H / (vh * sc));
+  renderer.getDrawingBufferSize(glassU.uRes.value);
   camera.aspect = W / H;
   camera.updateProjectionMatrix();
 }
 window.addEventListener('resize', fitCamera);
+
+// ---------------- orbit view ----------------
+// A drag on the picture detaches the view from the phone: the drawing can be
+// turned, zoomed and moved while it keeps growing from the sensors (live,
+// while recording and in playback). A small pyramid shows where the phone is.
+// "AR view" puts the view back behind the phone's camera.
+const orbitCam = new THREE.PerspectiveCamera(60, 1, 0.01, 100);
+const controls = new OrbitControls(orbitCam, canvas);
+controls.enablePan = true;
+let orbit = false;
+controls.addEventListener('start', () => {
+  if (orbit) return;
+  // start from exactly what the phone sees, pivoting on the drawing along the line of sight
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  const c = drawingCentre();
+  const d = c ? Math.max(0.3, c.clone().sub(camera.position).dot(fwd)) : 0.3;
+  controls.target.copy(camera.position).addScaledVector(fwd, d);
+  // back off along the line of sight until the whole drawing fits
+  const r = drawingRadius(controls.target), fit = r / Math.tan((camera.fov * DEG) / 2) * 1.2;
+  orbitCam.fov = camera.fov;
+  orbitCam.position.copy(controls.target).addScaledVector(fwd, -Math.max(d, fit));
+  orbitCam.lookAt(controls.target);
+  setOrbit(true);
+});
+function setOrbit(on) {
+  orbit = on;
+  phoneMark.visible = on;
+  $('btn-ar').hidden = !on;
+}
+$('btn-ar').addEventListener('click', () => setOrbit(false));
+
+/** Centre of the drawn points' bounding box, or null before anything is drawn. */
+function drawingCentre() {
+  const P = builder?.points;
+  if (!P?.length) return null;
+  const box = new THREE.Box3();
+  for (const x of P) box.expandByPoint(new THREE.Vector3(...x.p));
+  return box.getCenter(new THREE.Vector3());
+}
+
+/** Distance from c to the farthest drawn point. */
+function drawingRadius(c) {
+  let r = 0.1;
+  for (const x of builder?.points || []) r = Math.max(r, c.distanceTo(new THREE.Vector3(...x.p)));
+  return r;
+}
+
+/** The phone in orbit view: a small camera pyramid looking where the phone looks. */
+const phoneMark = (() => {
+  const w = 0.028, h = 0.05, d = 0.06, c = [[-w, -h], [w, -h], [w, h], [-w, h]].map(([x, y]) => [x, y, -d]);
+  const v = [];
+  for (const k of c) v.push(0, 0, 0, ...k);
+  for (let i = 0; i < 4; i++) v.push(...c[i], ...c[(i + 1) % 4]);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  const m = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xffb238 }));
+  m.visible = false;
+  scene.add(m);
+  return m;
+})();
 
 // ---------------- state ----------------
 const video = $('video');
@@ -262,6 +374,7 @@ async function refreshClips() {
 // ---------------- live ----------------
 function enterLive() {
   mode = 'live';
+  setOrbit(false);
   $('home').hidden = true;
   $('stage').hidden = false;
   $('bar-live').hidden = false;
@@ -346,6 +459,7 @@ function stopRecording() {
 // ---------------- playback ----------------
 function enterPlay(c) {
   mode = 'play';
+  setOrbit(false);
   clip = c;
   $('home').hidden = true;
   $('stage').hidden = false;
@@ -417,10 +531,18 @@ function frame(now) {
     if (pose && !debug.freeCamera) {
       camera.quaternion.set(...pose.q);
       camera.position.set(...pose.pos);
+      phoneMark.quaternion.copy(camera.quaternion);
+      phoneMark.position.copy(camera.position);
     }
+    glassU.uHasVideo.value = video.readyState >= 2 && video.videoWidth > 0 ? 1 : 0;
     if (builder.dirtyFrom !== Infinity) { pipes.invalidate(builder.dirtyFrom); builder.dirtyFrom = Infinity; }
     pipes.sync(builder.points, count);
-    renderer.render(scene, camera);
+    if (orbit) {
+      orbitCam.aspect = camera.aspect;
+      orbitCam.updateProjectionMatrix();
+      controls.update();
+    }
+    renderer.render(scene, orbit ? orbitCam : camera);
   }
   requestAnimationFrame(frame);
 }

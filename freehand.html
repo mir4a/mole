@@ -71,6 +71,7 @@
     .hud.top { top: 0; padding-top: max(12px, env(safe-area-inset-top)); justify-content: space-between; align-items: flex-start; }
     .hud.bottom { bottom: 0; padding-bottom: max(16px, env(safe-area-inset-bottom)); justify-content: center; flex-wrap: wrap; }
     .chip { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; font-size: 14px; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+    button.chip { min-height: 0; color: var(--fg); cursor: pointer; }
     .chip.live::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--halt); margin-right: 8px; vertical-align: 1px; animation: blink 1s steps(2) infinite; }
     @keyframes blink { 50% { opacity: 0.2; } }
     .hud.bottom button { background: var(--panel); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
@@ -96,6 +97,7 @@
       <ul>
         <li>The camera shows the room. The pencil's tip is 30 cm in front of the phone: move or turn the phone and it draws a glossy pipe that stays where you drew it.</li>
         <li>Hold the phone still and nothing moves. Short strokes with a pause in between work best.</li>
+        <li>Drag on the picture to turn the drawing around (pinch to zoom, two fingers to move it); it keeps drawing. <b>AR view</b> goes back to the camera's view.</li>
         <li>Record: the video and the phone's movements are saved in this browser. Play a clip back and the pipes grow again in time with it.</li>
       </ul>
       <p class="note">Turns are measured well. Moves are measured from the accelerometer stroke by stroke, and each stroke is corrected when the phone stops, so long non-stop sweeps drift more than short ones.</p>
@@ -118,6 +120,7 @@
 
   <div class="hud top">
     <span class="chip num" id="hud-state">Ready</span>
+    <button class="chip" id="btn-ar" hidden>AR view</button>
     <span class="chip num" id="hud-info">0.0 m</span>
   </div>
 

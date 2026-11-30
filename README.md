@@ -186,10 +186,24 @@ Smoothing and drift limits:
   its velocity fades with a 0.5 s time constant. In a simulated shaking
   carriage this halves the drift.
 
-The pipe is one colour and one continuous tube, built here rather than with
+The pipe is one continuous glass tube, built here rather than with
 TubeGeometry. Its cross-section is carried from point to point by parallel
-transport, so it never twists or jumps where mesh chunks meet. The material
-is one-sided, and the ends are rounded with the pipe's own radius.
+transport, so it never twists or jumps where mesh chunks meet. Its ends are
+closed with outward half spheres of its own radius.
+
+The glass refracts the camera picture. The video is also fed to WebGL as a
+texture, mapped exactly as the `<video>` under the canvas is cropped, and the
+tube shows it shifted along its surface normal: a little across the middle,
+more towards the edges (screen-space refraction). Studio reflections and
+highlights go on top. Without a camera picture the glass is plain
+transparency, denser towards the edges.
+
+Dragging on the picture detaches the view from the phone (OrbitControls):
+
+- drag to turn the drawing, pinch to zoom, two fingers to move it;
+- the drawing keeps growing, live, while recording and in playback;
+- an amber pyramid shows where the phone is;
+- **AR view** goes back to the camera's view.
 
 **Record** saves the camera video (MediaRecorder: mp4 on iPhone, webm
 elsewhere) and the sensor samples to IndexedDB. **Play** plays the video and
