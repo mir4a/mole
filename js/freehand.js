@@ -4,7 +4,6 @@
 // replay plays the video and rebuilds the pipes in time with it.
 
 import * as THREE from '../vendor/three.module.min.js';
-import { OrbitControls } from '../vendor/OrbitControls.js';
 import { PipeBuilder, buildRecording } from './freehand-path.js';
 import * as store from './store.js';
 import { keepAwake } from './sensors.js';
@@ -228,7 +227,7 @@ const perp3 = (t) => norm3(Math.abs(t[1]) < 0.9 ? cross3(t, [0, 1, 0]) : cross3(
 
 const pipes = new PipeView();
 // for poking at it from the console: moleFreehand.freeCamera = true, then move moleFreehand.camera
-const debug = { freeCamera: false, camera, get builder() { return builder; } };
+const debug = { freeCamera: false, camera, get orbitCam() { return orbitCam; }, get builder() { return builder; } };
 window.moleFreehand = debug;
 
 /** Field of view of the camera picture as shown (object-fit: cover crops it). */
@@ -248,50 +247,91 @@ function fitCamera() {
 window.addEventListener('resize', fitCamera);
 
 // ---------------- orbit view ----------------
-// A drag on the picture detaches the view from the phone: the drawing can be
-// turned, zoomed and moved while it keeps growing from the sensors (live,
-// while recording and in playback). A small pyramid shows where the phone is.
-// "AR view" puts the view back behind the phone's camera.
+// A drag on the picture detaches the view from the phone, starting from
+// exactly the frame on screen (no jump, the horizon's tilt kept): one finger
+// turns the view about the drawing in the middle of the frame (or the
+// pencil's tip if there is none), a pinch zooms, two fingers move. The
+// drawing keeps growing from the sensors (live, while recording and in
+// playback); a small pyramid shows where the phone is. "AR view" puts the
+// view back behind the phone's camera.
 const orbitCam = new THREE.PerspectiveCamera(60, 1, 0.01, 100);
-const controls = new OrbitControls(orbitCam, canvas);
-controls.enablePan = true;
+const pivot = new THREE.Vector3();
+const touches = new Map(); // pointerId -> { x, y }
 let orbit = false;
-controls.addEventListener('start', () => {
-  if (orbit) return;
-  // start from exactly what the phone sees, pivoting on the drawing along the line of sight
-  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-  const c = drawingCentre();
-  const d = c ? Math.max(0.3, c.clone().sub(camera.position).dot(fwd)) : 0.3;
-  controls.target.copy(camera.position).addScaledVector(fwd, d);
-  // back off along the line of sight until the whole drawing fits
-  const r = drawingRadius(controls.target), fit = r / Math.tan((camera.fov * DEG) / 2) * 1.2;
-  orbitCam.fov = camera.fov;
-  orbitCam.position.copy(controls.target).addScaledVector(fwd, -Math.max(d, fit));
-  orbitCam.lookAt(controls.target);
-  setOrbit(true);
+const TURN = 0.008;        // rad per px of drag
+
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!orbit) {
+    orbitCam.position.copy(camera.position);
+    orbitCam.quaternion.copy(camera.quaternion);
+    orbitCam.fov = camera.fov;
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+    pivot.copy(camera.position).addScaledVector(fwd, pivotDepth(fwd));
+    setOrbit(true);
+  }
 });
+for (const ev of ['pointerup', 'pointercancel']) canvas.addEventListener(ev, (e) => touches.delete(e.pointerId));
+canvas.addEventListener('pointermove', (e) => {
+  const t = touches.get(e.pointerId);
+  if (!t || !orbit) return;
+  const before = [...touches.values()].map((p) => ({ ...p }));
+  t.x = e.clientX; t.y = e.clientY;
+  const after = [...touches.values()];
+  if (after.length === 1) turnView(t.x - before[0].x, t.y - before[0].y);
+  else if (after.length >= 2) {
+    const mid = (l) => ({ x: (l[0].x + l[1].x) / 2, y: (l[0].y + l[1].y) / 2 }), span = (l) => Math.hypot(l[0].x - l[1].x, l[0].y - l[1].y);
+    const m0 = mid(before), m1 = mid(after);
+    zoomView(span(before) / Math.max(span(after), 1));
+    panView(m1.x - m0.x, m1.y - m0.y);
+  }
+});
+canvas.addEventListener('wheel', (e) => { if (orbit) { e.preventDefault(); zoomView(Math.exp(e.deltaY * 0.001)); } }, { passive: false });
+
+/** Turns the view about the pivot, about the view's own up and right axes. */
+function turnView(dx, dy) {
+  const up = new THREE.Vector3(0, 1, 0).applyQuaternion(orbitCam.quaternion);
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(orbitCam.quaternion);
+  const q = new THREE.Quaternion().setFromAxisAngle(up, -dx * TURN)
+    .multiply(new THREE.Quaternion().setFromAxisAngle(right, -dy * TURN));
+  orbitCam.position.sub(pivot).applyQuaternion(q).add(pivot);
+  orbitCam.quaternion.premultiply(q);
+}
+
+/** Moves the view towards (k < 1) or away from (k > 1) the pivot. */
+function zoomView(k) {
+  const off = orbitCam.position.clone().sub(pivot);
+  const d = Math.min(Math.max(off.length() * k, 0.05), 30);
+  orbitCam.position.copy(pivot).add(off.setLength(d));
+}
+
+/** Slides the view and its pivot with two fingers. */
+function panView(dx, dy) {
+  const d = orbitCam.position.distanceTo(pivot);
+  const perPx = (2 * d * Math.tan((orbitCam.fov * DEG) / 2)) / (canvas.clientHeight || 1);
+  const shift = new THREE.Vector3(-dx * perPx, dy * perPx, 0).applyQuaternion(orbitCam.quaternion);
+  orbitCam.position.add(shift);
+  pivot.add(shift);
+}
+
+/** Distance along the line of sight to the drawing in the middle of the frame, or to the pencil's tip. */
+function pivotDepth(fwd) {
+  let best = null;
+  for (const x of builder?.points || []) {
+    const v = new THREE.Vector3(...x.p).sub(camera.position), d = v.dot(fwd);
+    if (d < 0.05) continue;
+    if (v.addScaledVector(fwd, -d).length() < d * 0.27 && (best == null || d < best)) best = d; // within ~15° of the centre
+  }
+  return best ?? 0.3;
+}
+
 function setOrbit(on) {
   orbit = on;
   phoneMark.visible = on;
   $('btn-ar').hidden = !on;
 }
 $('btn-ar').addEventListener('click', () => setOrbit(false));
-
-/** Centre of the drawn points' bounding box, or null before anything is drawn. */
-function drawingCentre() {
-  const P = builder?.points;
-  if (!P?.length) return null;
-  const box = new THREE.Box3();
-  for (const x of P) box.expandByPoint(new THREE.Vector3(...x.p));
-  return box.getCenter(new THREE.Vector3());
-}
-
-/** Distance from c to the farthest drawn point. */
-function drawingRadius(c) {
-  let r = 0.1;
-  for (const x of builder?.points || []) r = Math.max(r, c.distanceTo(new THREE.Vector3(...x.p)));
-  return r;
-}
 
 /** The phone in orbit view: a small camera pyramid looking where the phone looks. */
 const phoneMark = (() => {
@@ -540,7 +580,7 @@ function frame(now) {
     if (orbit) {
       orbitCam.aspect = camera.aspect;
       orbitCam.updateProjectionMatrix();
-      controls.update();
+      phoneMark.visible = orbitCam.position.distanceTo(camera.position) > 0.12; // not while it would sit on the lens
     }
     renderer.render(scene, orbit ? orbitCam : camera);
   }

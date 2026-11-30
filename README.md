@@ -198,9 +198,11 @@ more towards the edges (screen-space refraction). Studio reflections and
 highlights go on top. Without a camera picture the glass is plain
 transparency, denser towards the edges.
 
-Dragging on the picture detaches the view from the phone (OrbitControls):
+Dragging on the picture detaches the view from the phone. The view starts
+from exactly the frame on screen, with no jump and the horizon's tilt kept:
 
-- drag to turn the drawing, pinch to zoom, two fingers to move it;
+- drag to turn the view about the drawing in the middle of the frame (or the
+  pencil's tip if there is none), pinch to zoom, two fingers to move it;
 - the drawing keeps growing, live, while recording and in playback;
 - an amber pyramid shows where the phone is;
 - **AR view** goes back to the camera's view.
