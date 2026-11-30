@@ -192,4 +192,23 @@ for (const sign of [1, -1]) {
   console.log(`\n# freehand pencil${sign < 0 ? ' (iPhone signs)' : ''}: still ${(still * 100).toFixed(1)} cm, stroke ${(stroke * 100).toFixed(1)} cm (true 32), still after ${(drift * 100).toFixed(1)} cm, 60° turn ${(turned * 100).toFixed(0)} cm → ${ok ? 'OK' : 'FAIL'}`);
   if (!ok) failed++;
 }
+// Freehand in a hand that trembles (draws nothing) and in a shaking train
+// carriage (never still, so strokes run on: the velocity leak keeps the drift
+// to a few metres a minute instead of tens).
+{
+  let seed = 3; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5) * 2;
+  const run = (secs, accNoise, sway) => {
+    const b = new PipeBuilder();
+    for (let i = 0, t = 0; i < secs * 60; i++, t += 1000 / 60) {
+      const a = [rnd() * accNoise + sway * Math.sin(t / 900), rnd() * accNoise, rnd() * accNoise + sway * Math.cos(t / 1300)];
+      b.push(['m', t, ...a, a[0], 9.81 + a[1], a[2]]);
+      b.push(['o', t, rnd() * 0.3, 90 + rnd() * 0.3, rnd() * 0.3, 0]);
+    }
+    return b;
+  };
+  const tremor = run(20, 0.15, 0), train = run(60, 0.9, 0.4);
+  const ok = tremor.length < 0.05 && train.length < 20; // 31 m without the leak; much of the rest is the sway itself
+  console.log(`\n# freehand noise: trembling hand 20 s → ${(tremor.length * 100).toFixed(1)} cm drawn, shaking train 60 s → ${train.length.toFixed(1)} m drawn → ${ok ? 'OK' : 'FAIL'}`);
+  if (!ok) failed++;
+}
 process.exit(failed ? 1 : 0);

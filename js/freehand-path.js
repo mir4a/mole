@@ -25,13 +25,19 @@
 
 const DEG = Math.PI / 180;
 const REACH = 0.3;        // m from the camera to the pencil's tip
-const STEP = 0.006;       // m between pipe points
-const TIP_TAU = 0.03;     // s, smoothing of the tip
+const STEP = 0.012;       // m between pipe points: not much under the pipe's radius, or jitter folds the tube
+// The tip is smoothed by a One Euro filter: heavily when it moves slowly (hand
+// tremor, sensor noise), hardly at all in a fast stroke (no lag).
+const TIP_MIN_CUTOFF = 1.5; // Hz at rest
+const TIP_BETA = 4;         // Hz more per m/s of tip speed
+const TIP_D_CUTOFF = 1;     // Hz, for the speed estimate
 const STILL_WIN = 250;    // ms of motion for the stillness test
 const START_ACC = 0.45;   // m/s² RMS: the phone is being moved
 const STILL_ACC = 0.18;   // m/s² RMS: ... and is held still again
 const STILL_SEC = 0.15;   // s below STILL_ACC that end a stroke
 const MAX_STROKE = 6;     // s: past this, end the stroke anyway (drift grows with t²)
+const LEAK_AFTER = 1.5;   // s: a hand gesture is shorter; past this (a moving train, a walk)...
+const LEAK_TAU = 0.5;     // s ... the velocity fades, so drift can't build up
 
 // ---------- quaternions [x, y, z, w] ----------
 
@@ -154,13 +160,14 @@ export class PipeBuilder {
       this.stillFor = 0;
     }
     const aw = quatRotate(this.q, a).map((x) => x * this.accSign);
+    const leak = (t - this.stroke.t0) / 1000 > LEAK_AFTER ? Math.exp(-dt / LEAK_TAU) : 1;
     for (let i = 0; i < 3; i++) {
-      this.vel[i] += aw[i] * dt;
+      this.vel[i] = (this.vel[i] + aw[i] * dt) * leak;
       this.pos[i] += this.vel[i] * dt;
     }
     this.stillFor = rms < STILL_ACC ? this.stillFor + dt : 0;
     if (this.stillFor >= STILL_SEC || (t - this.stroke.t0) / 1000 > MAX_STROKE) this.endStroke(t);
-    this.moveTip(t, dt);
+    this.moveTip(t);
   }
 
   /** Still again: the velocity must be zero, so its error is a bias over the stroke. */
@@ -193,16 +200,22 @@ export class PipeBuilder {
     this.lastT = t;
     this.q = cameraQuat(alpha, beta, gamma, screen || 0);
     this.poses.push({ t, q: this.q, pos: this.pos.slice() });
-    this.moveTip(t, dt);
+    this.moveTip(t);
   }
 
-  moveTip(t, dt) {
+  moveTip(t) {
     if (!this.q) return;
     const fwd = quatRotate(this.q, [0, 0, -1]);
     const want = this.pos.map((x, i) => x + fwd[i] * REACH);
-    if (!this.tip) this.tip = want;
-    else {
-      const k = 1 - Math.exp(-dt / TIP_TAU);
+    const dt = this.tipT == null ? 0 : (t - this.tipT) / 1000;
+    if (!this.tip) { this.tip = want; this.tipV = 0; this.tipT = t; }
+    else if (dt > 0) {
+      this.tipT = t;
+      // One Euro filter: the cutoff rises with the tip's (smoothed) speed
+      const al = (fc) => 1 / (1 + 1 / (2 * Math.PI * fc * Math.min(dt, 0.1)));
+      const speed = dist(want, this.tip) / dt;
+      this.tipV += (speed - this.tipV) * al(TIP_D_CUTOFF);
+      const k = al(TIP_MIN_CUTOFF + TIP_BETA * this.tipV);
       this.tip = this.tip.map((x, i) => x + (want[i] - x) * k);
     }
     const last = this.points.at(-1);

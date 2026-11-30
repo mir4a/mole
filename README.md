@@ -175,9 +175,21 @@ front of the camera, and it moves only when the phone does:
 - **Long strokes drift more:** the error grows with the square of the stroke's
   length in time. A stroke is closed after 6 s.
 
-The pipe is one colour and one continuous tube. It is built in chunks that
-share the curve's tangent at their ends, and it has rounded ends of its own
-radius.
+Smoothing and drift limits:
+
+- The tip runs through a One Euro filter. It smooths heavily while the tip
+  moves slowly (hand tremor, sensor noise) and hardly at all in a fast stroke,
+  so there is no lag. Points are at least 12 mm apart, close to the pipe's
+  radius: closer, noisy points bend the tube tighter than its own radius and
+  fold it through itself.
+- A stroke longer than 1.5 s isn't a hand gesture (a moving train, a walk), so
+  its velocity fades with a 0.5 s time constant. In a simulated shaking
+  carriage this halves the drift.
+
+The pipe is one colour and one continuous tube, built here rather than with
+TubeGeometry. Its cross-section is carried from point to point by parallel
+transport, so it never twists or jumps where mesh chunks meet. The material
+is one-sided, and the ends are rounded with the pipe's own radius.
 
 **Record** saves the camera video (MediaRecorder: mp4 on iPhone, webm
 elsewhere) and the sensor samples to IndexedDB. **Play** plays the video and

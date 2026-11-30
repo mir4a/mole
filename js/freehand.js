@@ -52,22 +52,29 @@ function studioEnvironment() {
 }
 
 /**
- * Draws the first `count` points as one continuous pipe: tube chunks whose
- * ends share the curve's tangent (each chunk is cut from a curve through its
- * neighbours' points too), and rounded ends of the pipe's own radius.
+ * Draws the first `count` points as one continuous pipe. The tube is built
+ * here rather than with TubeGeometry: its cross-section is carried from point
+ * to point by parallel transport over the whole pipe, so it never twists or
+ * jumps where one mesh chunk meets the next. One-sided material: where a
+ * tight bend folds the tube, the inside doesn't show as dark patches.
  */
+const SIDES = 16;
 class PipeView {
   constructor() {
     this.group = new THREE.Group();
     scene.add(this.group);
     this.meshes = new Map(); // key -> { mesh, end }
-    this.mat = new THREE.MeshPhysicalMaterial({ color: COLOR, metalness: 0.1, roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.08, envMapIntensity: 1.2, side: THREE.DoubleSide });
-    this.capGeo = new THREE.SphereGeometry(RADIUS, 16, 12); // as many sides as the tube: no seam where they meet
+    this.mat = new THREE.MeshPhysicalMaterial({ color: COLOR, metalness: 0.1, roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.08, envMapIntensity: 1.2 });
+    this.capGeo = new THREE.SphereGeometry(RADIUS, SIDES, 12);
+    this.frames = [];        // per point: { t: tangent, n: normal }
+    this.framesFor = null;   // the points array they belong to
   }
 
   clear() {
     for (const { mesh } of this.meshes.values()) this.drop(mesh);
     this.meshes.clear();
+    this.frames = [];
+    this.framesFor = null;
   }
 
   drop(mesh) {
@@ -88,10 +95,62 @@ class PipeView {
   /** Points from index `from` on were moved (a stroke's correction): rebuild what shows them. */
   invalidate(from) {
     for (const [key, v] of this.meshes) if (parseInt(v.end, 10) >= from - 1) { this.drop(v.mesh); this.meshes.delete(key); }
+    this.frames.length = Math.min(this.frames.length, Math.max(from - 1, 0));
+  }
+
+  /** Tangent and parallel-transported normal at every point (the last one is redone as points arrive). */
+  updateFrames(points) {
+    if (this.framesFor !== points) { this.frames = []; this.framesFor = points; }
+    const F = this.frames, n = points.length;
+    F.length = Math.min(F.length, Math.max(n - 2, 0)); // the old last frame had no point after it
+    for (let i = F.length; i < n; i++) {
+      const p = (k) => points[Math.min(Math.max(k, 0), n - 1)].p;
+      let t = sub3(p(i + 1), p(i - 1));
+      if (len3(t) < 1e-9) t = F[i - 1]?.t ?? [1, 0, 0];
+      t = norm3(t);
+      let nn;
+      if (i === 0 || !F[i - 1]) nn = perp3(t);
+      else {
+        const prev = F[i - 1].n, d = dot3(prev, t);
+        nn = [prev[0] - d * t[0], prev[1] - d * t[1], prev[2] - d * t[2]];
+        nn = len3(nn) < 1e-6 ? perp3(t) : norm3(nn);
+      }
+      F.push({ t, n: nn });
+    }
+  }
+
+  /** A tube through points a..b (inclusive) on the shared frames. */
+  tube(points, a, b) {
+    const rings = b - a + 1, pos = new Float32Array(rings * SIDES * 3), nor = new Float32Array(rings * SIDES * 3);
+    for (let r = 0; r < rings; r++) {
+      const { t, n } = this.frames[a + r], bn = cross3(t, n), c = points[a + r].p;
+      for (let k = 0; k < SIDES; k++) {
+        const th = (k / SIDES) * Math.PI * 2, cs = Math.cos(th), sn = Math.sin(th);
+        const o = (r * SIDES + k) * 3;
+        for (let d = 0; d < 3; d++) {
+          const dir = cs * n[d] + sn * bn[d];
+          nor[o + d] = dir;
+          pos[o + d] = c[d] + dir * RADIUS;
+        }
+      }
+    }
+    const idx = [];
+    for (let r = 0; r < rings - 1; r++) {
+      for (let k = 0; k < SIDES; k++) {
+        const a0 = r * SIDES + k, a1 = r * SIDES + ((k + 1) % SIDES), b0 = a0 + SIDES, b1 = a1 + SIDES;
+        idx.push(a0, a1, b0, a1, b1, b0); // counter-clockwise seen from outside
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    g.setIndex(idx);
+    return new THREE.Mesh(g, this.mat);
   }
 
   sync(points, count) {
     const want = new Set();
+    this.updateFrames(points);
     for (const [key, idx] of [['cap0', 0], ['cap1', count - 1]]) {
       if (count < 1) break;
       want.add(key);
@@ -102,21 +161,21 @@ class PipeView {
       const a = c * CHUNK, b = Math.min((c + 1) * CHUNK, count - 1);
       const key = `t${c}`;
       want.add(key);
-      const lo = Math.max(a - 1, 0), hi = Math.min(b + 1, count - 1);
-      this.put(key, `${b}:${hi}`, () => { // rebuilt once more when the point past its end arrives
-        // the curve runs one point past each end, so neighbouring chunks meet with the same tangent
-        const pts = points.slice(lo, hi + 1).map((x) => new THREE.Vector3(...x.p));
-        if (pts.length < 2) return new THREE.Group();
-        const full = pts.length > 2 ? new THREE.CatmullRomCurve3(pts, false, 'centripetal') : new THREE.LineCurve3(pts[0], pts[1]);
-        const n = pts.length - 1, u0 = (a - lo) / n, u1 = (b - lo) / n;
-        const part = new THREE.Curve();
-        part.getPoint = (u, out = new THREE.Vector3()) => full.getPoint(u0 + (u1 - u0) * u, out);
-        return new THREE.Mesh(new THREE.TubeGeometry(part, Math.max(2, (b - a) * 2), RADIUS, 16, false), this.mat);
-      });
+      // a ring's tangent depends on the next point: rebuilt once that arrives
+      this.put(key, `${b}:${Math.min(b + 1, points.length - 1)}`, () => this.tube(points, a, b));
     }
     for (const [key, { mesh }] of this.meshes) if (!want.has(key)) { this.drop(mesh); this.meshes.delete(key); }
   }
 }
+
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const len3 = (a) => Math.hypot(a[0], a[1], a[2]);
+const norm3 = (a) => { const l = len3(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+/** Any unit vector square to t. */
+const perp3 = (t) => norm3(Math.abs(t[1]) < 0.9 ? cross3(t, [0, 1, 0]) : cross3(t, [1, 0, 0]));
+
 const pipes = new PipeView();
 // for poking at it from the console: moleFreehand.freeCamera = true, then move moleFreehand.camera
 const debug = { freeCamera: false, camera, get builder() { return builder; } };
