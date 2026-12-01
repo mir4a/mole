@@ -464,11 +464,18 @@ $('btn-start').addEventListener('click', async () => {
   if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') asks.push(DeviceOrientationEvent.requestPermission().catch(() => 'denied'));
   const res = await Promise.all(asks);
   if (res.includes('denied')) { setStatus(st, 'Motion access was refused. Allow it in the browser settings and reload.', 'bad'); return; }
+  const cam = { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } };
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({ video: cam, audio: true });
   } catch {
-    stream = null;
-    toast('No camera (refused or missing): pipes are drawn on black, and only the movements are recorded.', 6000);
+    // no microphone (refused or missing): the camera alone, recorded silent
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: cam, audio: false });
+      toast('No microphone: clips are recorded without sound.', 5000);
+    } catch {
+      stream = null;
+      toast('No camera (refused or missing): pipes are drawn on black, and only the movements are recorded.', 6000);
+    }
   }
   enterLive();
 });
@@ -490,6 +497,8 @@ async function refreshClips() {
 // ---------------- live ----------------
 function enterLive() {
   mode = 'live';
+  video.muted = true; // the camera's own sound would echo
+  if (audio) audio.speaker.gain.value = 0;
   setOrbit(false);
   $('home').hidden = true;
   $('stage').hidden = false;
@@ -528,8 +537,7 @@ $('btn-rec').addEventListener('click', () => (recorder ? stopRecording() : start
 
 function startRecording() {
   recChunks = [];
-  recMime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
-    .find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
+  recMime = pickMime();
   const begin = () => {
     recStart = performance.now();
     recSamples = [];
@@ -575,6 +583,8 @@ function stopRecording() {
 // ---------------- playback ----------------
 function enterPlay(c) {
   mode = 'play';
+  video.muted = false; // a clip plays with its sound
+  if (audio) audio.speaker.gain.value = 1;
   exported = null;
   $('btn-save').hidden = true;
   setOrbit(false);
@@ -619,6 +629,32 @@ video.addEventListener('ended', () => {
   if (exporting) finishExport(true);
 });
 
+// ---------------- sound ----------------
+/** Video with sound, as the browser supports it: mp4 (H.264 + AAC) first, else webm (+ Opus). */
+function pickMime() {
+  return ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+    .find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
+}
+
+// The <video>'s sound is routed through Web Audio once an export needs it
+// (to the speakers, and to a stream the recorder can take). The route can't
+// be undone, so the speaker branch is silenced while the camera is live.
+let audio = null; // { ctx, speaker: GainNode, dest }
+function clipAudio() {
+  try {
+    if (!audio) {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = ctx.createMediaElementSource(video), speaker = ctx.createGain(), dest = ctx.createMediaStreamDestination();
+      src.connect(speaker).connect(ctx.destination);
+      src.connect(dest);
+      audio = { ctx, speaker, dest };
+    }
+    audio.ctx.resume?.();
+    audio.speaker.gain.value = 1;
+    return audio.dest.stream;
+  } catch { return null; }
+}
+
 // ---------------- export to a video file ----------------
 // Plays the clip from the start once and records the canvas (camera picture,
 // pipe, balls; not the buttons) with MediaRecorder. The canvas renders at the
@@ -633,8 +669,7 @@ $('btn-save').addEventListener('click', saveExport);
 
 async function startExport() {
   if (!clip) return;
-  const mime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm']
-    .find((m) => window.MediaRecorder?.isTypeSupported?.(m));
+  const mime = pickMime();
   if (!canvas.captureStream || !window.MediaRecorder || !mime) { toast("This browser can't record the picture into a video.", 5000); return; }
   setPlaying(false);
   exported = null;
@@ -650,7 +685,10 @@ async function startExport() {
   video.style.opacity = '0';
   const ex = exporting = { chunks: [], mime };
   fitCamera(EW, EH);
-  const rec = new MediaRecorder(canvas.captureStream(30), { mimeType: mime, videoBitsPerSecond: 8_000_000 });
+  const out = canvas.captureStream(30);
+  const sound = clipUrl ? clipAudio() : null; // the clip's sound, through Web Audio (Safari can't capture a <video>'s own)
+  for (const t of sound?.getAudioTracks() || []) out.addTrack(t);
+  const rec = new MediaRecorder(out, { mimeType: mime, videoBitsPerSecond: 8_000_000, audioBitsPerSecond: 128_000 });
   rec.ondataavailable = (e) => { if (e.data?.size) ex.chunks.push(e.data); }; // the last piece arrives after stop()
   exporting.recorder = rec;
   rec.start(500);

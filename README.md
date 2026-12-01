@@ -210,7 +210,12 @@ transparency, denser towards the edges.
 **Export video** (in playback) plays the clip from the start once and
 records the canvas into a video file with `canvas.captureStream(30)` and
 MediaRecorder (mp4/H.264 where supported, else webm, 8 Mbit/s). The file
-holds the camera picture, the pipe and the balls, not the buttons:
+holds the camera picture, the pipe and the balls, and the clip's sound, but
+not the buttons:
+
+- **Sound:** Safari can't capture a `<video>`'s sound directly. So the sound
+  is routed through Web Audio, to the speakers and to a stream that the
+  recorder takes.
 
 - **Frame:** the canvas renders at 1080×1920 (1920×1080 for landscape video),
   shown letterboxed on screen meanwhile.
@@ -233,8 +238,10 @@ from exactly the frame on screen, with no jump and the horizon's tilt kept:
 - an amber pyramid shows where the phone is;
 - **AR view** goes back to the camera's view.
 
-**Record** saves the camera video (MediaRecorder: mp4 on iPhone, webm
-elsewhere) and the sensor samples to IndexedDB. **Play** plays the video and
+**Record** saves the camera video with the microphone's sound (MediaRecorder:
+mp4 on iPhone, webm elsewhere; silent if the microphone is refused) and the
+sensor samples to IndexedDB. Live, the picture plays muted, so there is no
+echo; clips play back with their sound. **Play** plays the video and
 rebuilds the pipe from the samples on the video's clock, so seeking works too.
 Without a camera only the movements are recorded and play over black. The
 camera's field of view is assumed (65° across the long side), which is typical
