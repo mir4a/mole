@@ -211,4 +211,23 @@ for (const sign of [1, -1]) {
   console.log(`\n# freehand noise: trembling hand 20 s → ${(tremor.length * 100).toFixed(1)} cm drawn, shaking train 60 s → ${train.length.toFixed(1)} m drawn → ${ok ? 'OK' : 'FAIL'}`);
   if (!ok) failed++;
 }
+// Freehand: a sharp flick of the hand (25 m/s² for 60 ms) puts one ball on
+// the pipe; ordinary strokes put none.
+{
+  const b = new PipeBuilder();
+  let t = 0;
+  const run = (ax, n) => {
+    for (let i = 0; i < n; i++) {
+      t += 1000 / 60;
+      b.push(['m', t, ax, 0, 0, ax, 9.81, 0]);
+      b.push(['o', t, 0, 90, 0, 0]);
+    }
+  };
+  run(0, 60); run(2, 24); run(-2, 24); run(0, 60);
+  const plain = b.balls.length;
+  run(25, 4); run(-25, 4); run(0, 60);
+  const ok = plain === 0 && b.balls.length === 1 && b.balls[0].size >= 3 && b.balls[0].size <= 5;
+  console.log(`\n# freehand flick: ${plain} balls from strokes, ${b.balls.length} from a flick (size ${b.balls[0]?.size.toFixed(1)} pipe radii) → ${ok ? 'OK' : 'FAIL'}`);
+  if (!ok) failed++;
+}
 process.exit(failed ? 1 : 0);

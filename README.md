@@ -191,6 +191,15 @@ TubeGeometry. Its cross-section is carried from point to point by parallel
 transport, so it never twists or jumps where mesh chunks meet. Its ends are
 closed with outward half spheres of its own radius.
 
+A sharp jerk of the hand inflates the pipe into a ball there. A drawing
+stroke stays under ~5 m/s², while a flick reaches 15-40, so the trigger is
+12 m/s² of gravity-free acceleration. The ball goes where the tip was at the
+jerk's peak, sized by the peak: 3 to 5 pipe radii. It swells in about 0.4 s,
+a little past full size and back, and then the pipe carries on as before.
+Its profile is a sphere merged into the tube by a smooth union, so there is
+no seam. The rings there are finer, and their normals lean with the
+changing radius. In playback a ball swells at the same moment of the video.
+
 The glass refracts the camera picture. The video is also fed to WebGL as a
 texture, mapped exactly as the `<video>` under the canvas is cropped, and the
 tube shows it shifted along its surface normal: a little across the middle,

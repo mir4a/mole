@@ -162,27 +162,72 @@ class PipeView {
         nn = [prev[0] - d * t[0], prev[1] - d * t[1], prev[2] - d * t[2]];
         nn = len3(nn) < 1e-6 ? perp3(t) : norm3(nn);
       }
-      F.push({ t, n: nn });
+      F.push({ t, n: nn, s: i === 0 ? 0 : F[i - 1].s + len3(sub3(p(i), p(i - 1))) }); // s: length along the pipe
     }
   }
 
-  /** A tube through points a..b (inclusive) on the shared frames. */
-  tube(points, a, b) {
-    const rings = b - a + 1, pos = new Float32Array(rings * SIDES * 3), nor = new Float32Array(rings * SIDES * 3);
-    for (let r = 0; r < rings; r++) {
-      const { t, n } = this.frames[a + r], bn = cross3(t, n), c = points[a + r].p;
-      for (let k = 0; k < SIDES; k++) {
-        const th = (k / SIDES) * Math.PI * 2, cs = Math.cos(th), sn = Math.sin(th);
-        const o = (r * SIDES + k) * 3;
-        for (let d = 0; d < 3; d++) {
-          const dir = cs * n[d] + sn * bn[d];
-          nor[o + d] = dir;
-          pos[o + d] = c[d] + dir * RADIUS;
-        }
+  /** Pipe radius at length s along it, with the balls inflated as at time T. */
+  radiusAt(s, live) {
+    let r = RADIUS;
+    for (const b of live) {
+      const ds = s - b.s;
+      if (Math.abs(ds) >= b.r) continue;
+      const sph = Math.sqrt(b.r * b.r - ds * ds);
+      r = Math.pow(r ** 4 + sph ** 4, 0.25); // a smooth union: the ball flows into the pipe
+    }
+    return r;
+  }
+
+  /** Balls showing at time T: centre (length along the pipe), current radius, and a key for rebuilding. */
+  liveBalls(balls, count, T) {
+    const out = [];
+    for (const b of balls || []) {
+      if (b.i >= count || b.t > T || !this.frames[b.i]) continue;
+      const k = inflate((T - b.t) / 1000);
+      if (k <= 0) continue;
+      out.push({ s: this.frames[b.i].s, r: b.size * RADIUS * k, key: `${b.i}:${Math.round(k * 60)}` });
+    }
+    return out;
+  }
+
+  /**
+   * A tube through points a..b (inclusive) on the shared frames. Where a ball
+   * swells it, each step is split into finer rings, and the normals lean
+   * with the changing radius so the ball is shaded round.
+   */
+  tube(points, a, b, live) {
+    const F = this.frames, rings = [];
+    const lerp = (x, y, u) => [x[0] + (y[0] - x[0]) * u, x[1] + (y[1] - x[1]) * u, x[2] + (y[2] - x[2]) * u];
+    for (let i = a; i <= b; i++) {
+      const f = F[i], next = i < b ? F[i + 1] : null;
+      const swollen = live.length && (this.radiusAt(f.s, live) > RADIUS * 1.02 || (next && this.radiusAt(next.s, live) > RADIUS * 1.02));
+      const sub = next ? (swollen ? 6 : 1) : 1;
+      for (let k = 0; k < sub; k++) {
+        const u = k / sub;
+        if (!next || u === 0) { rings.push({ c: points[i].p, t: f.t, n: f.n, s: f.s }); continue; }
+        const t = norm3(lerp(f.t, next.t, u));
+        let n = lerp(f.n, next.n, u);
+        const d = dot3(n, t);
+        n = norm3([n[0] - d * t[0], n[1] - d * t[1], n[2] - d * t[2]]);
+        rings.push({ c: lerp(points[i].p, points[i + 1].p, u), t, n, s: f.s + (next.s - f.s) * u });
       }
     }
+    for (const g of rings) g.r = live.length ? this.radiusAt(g.s, live) : RADIUS;
+    const N = rings.length, pos = new Float32Array(N * SIDES * 3), nor = new Float32Array(N * SIDES * 3);
+    rings.forEach((g, r) => {
+      const p0 = rings[Math.max(r - 1, 0)], p1 = rings[Math.min(r + 1, N - 1)];
+      const drds = p1.s > p0.s ? (p1.r - p0.r) / (p1.s - p0.s) : 0;
+      const bn = cross3(g.t, g.n);
+      for (let k = 0; k < SIDES; k++) {
+        const th = (k / SIDES) * Math.PI * 2, cs = Math.cos(th), sn = Math.sin(th);
+        const dir = [0, 1, 2].map((d) => cs * g.n[d] + sn * bn[d]);
+        const nn = norm3([0, 1, 2].map((d) => dir[d] - g.t[d] * drds));
+        const o = (r * SIDES + k) * 3;
+        for (let d = 0; d < 3; d++) { nor[o + d] = nn[d]; pos[o + d] = g.c[d] + dir[d] * g.r; }
+      }
+    });
     const idx = [];
-    for (let r = 0; r < rings - 1; r++) {
+    for (let r = 0; r < N - 1; r++) {
       for (let k = 0; k < SIDES; k++) {
         const a0 = r * SIDES + k, a1 = r * SIDES + ((k + 1) % SIDES), b0 = a0 + SIDES, b1 = a1 + SIDES;
         idx.push(a0, a1, b0, a1, b1, b0); // counter-clockwise seen from outside
@@ -195,9 +240,11 @@ class PipeView {
     return new THREE.Mesh(g, this.mat);
   }
 
-  sync(points, count) {
+  /** Draws the first `count` points, with the balls as they are at time T (ms, the samples' clock). */
+  sync(points, count, balls = [], T = Infinity) {
     const want = new Set();
     this.updateFrames(points);
+    const live = this.liveBalls(balls, count, T);
     for (const [key, idx] of [['cap0', 0], ['cap1', count - 1]]) {
       if (count < 1) break;
       want.add(key);
@@ -205,16 +252,27 @@ class PipeView {
       m.position.set(...points[idx].p);
       const t = this.frames[idx]?.t ?? [0, 0, -1], out = key === 'cap0' ? t.map((x) => -x) : t;
       m.quaternion.setFromUnitVectors(UP, new THREE.Vector3(...out));
+      m.scale.setScalar(live.length && this.frames[idx] ? this.radiusAt(this.frames[idx].s, live) / RADIUS : 1);
     }
     for (let c = 0; c * CHUNK < count - 1; c++) {
       const a = c * CHUNK, b = Math.min((c + 1) * CHUNK, count - 1);
       const key = `t${c}`;
       want.add(key);
-      // a ring's tangent depends on the next point: rebuilt once that arrives
-      this.put(key, `${b}:${Math.min(b + 1, points.length - 1)}`, () => this.tube(points, a, b));
+      // balls that reach into this chunk, and how inflated they are
+      const sa = this.frames[a].s, sb = this.frames[b].s;
+      const here = live.filter((x) => x.s + x.r > sa && x.s - x.r < sb);
+      // a ring's tangent depends on the next point: rebuilt once that arrives (and as its balls inflate)
+      this.put(key, `${b}:${Math.min(b + 1, points.length - 1)}|${here.map((x) => x.key).join(',')}`, () => this.tube(points, a, b, here));
     }
     for (const [key, { mesh }] of this.meshes) if (!want.has(key)) { this.drop(mesh); this.meshes.delete(key); }
   }
+}
+
+/** A ball's size over time (s since the jerk): swells in ~0.4 s, a little past full and back. */
+function inflate(age) {
+  if (age <= 0) return 0;
+  const x = Math.min(age / 0.4, 1) - 1, c = 1.7;
+  return 1 + (c + 1) * x ** 3 + c * x ** 2;
 }
 
 const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -576,7 +634,9 @@ function frame(now) {
     }
     glassU.uHasVideo.value = video.readyState >= 2 && video.videoWidth > 0 ? 1 : 0;
     if (builder.dirtyFrom !== Infinity) { pipes.invalidate(builder.dirtyFrom); builder.dirtyFrom = Infinity; }
-    pipes.sync(builder.points, count);
+    // the balls' clock: the samples' time (ms since recording started, or performance.now() before)
+    const T = mode === 'live' ? (recSamples ? now - recStart : now) : Math.min(clipT(), clip.durationMs);
+    pipes.sync(builder.points, count, builder.balls, T);
     if (orbit) {
       orbitCam.aspect = camera.aspect;
       orbitCam.updateProjectionMatrix();

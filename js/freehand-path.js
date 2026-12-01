@@ -36,6 +36,12 @@ const START_ACC = 0.45;   // m/s² RMS: the phone is being moved
 const STILL_ACC = 0.18;   // m/s² RMS: ... and is held still again
 const STILL_SEC = 0.15;   // s below STILL_ACC that end a stroke
 const MAX_STROKE = 6;     // s: past this, end the stroke anyway (drift grows with t²)
+// A sharp jerk of the hand (a flick: 15-40 m/s², where drawing strokes stay
+// under ~5) inflates the pipe into a ball at that spot.
+const JERK_ACC = 12;      // m/s² of gravity-free acceleration
+const JERK_GAP = 400;     // ms between two balls
+const BALL_MIN = 3;       // ball radius in pipe radii, at JERK_ACC...
+const BALL_MAX = 5;       // ... and for the hardest flicks (30 m/s² and up)
 const LEAK_AFTER = 1.5;   // s: a hand gesture is shorter; past this (a moving train, a walk)...
 const LEAK_TAU = 0.5;     // s ... the velocity fades, so drift can't build up
 
@@ -124,6 +130,9 @@ export class PipeBuilder {
     this.lastT = null;
     this.lastMotionT = null;
     this.dirtyFrom = Infinity;
+    this.balls = [];       // { t, i, size }: inflate at point i from time t, to size pipe radii
+    this.jerk = null;
+    this.lastBallT = -Infinity;
   }
 
   push(s) {
@@ -147,6 +156,7 @@ export class PipeBuilder {
       if (m > 8 && m < 11.5 && Math.abs(gw[1]) > 0.9 * m) this.accSign = Math.sign(gw[1]);
     }
     const e = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+    this.watchJerk(t, Math.sqrt(e));
     this.win.push([t, e]);
     this.winSum += e;
     while (this.win.length && t - this.win[0][0] > STILL_WIN) this.winSum -= this.win.shift()[1];
@@ -168,6 +178,24 @@ export class PipeBuilder {
     this.stillFor = rms < STILL_ACC ? this.stillFor + dt : 0;
     if (this.stillFor >= STILL_SEC || (t - this.stroke.t0) / 1000 > MAX_STROKE) this.endStroke(t);
     this.moveTip(t);
+  }
+
+  /** Follows a jerk to its peak; a ball goes where the tip was at the peak, sized by it. */
+  watchJerk(t, mag) {
+    const j = this.jerk;
+    if (j) {
+      if (mag > j.peak) { j.peak = mag; j.t = t; j.i = this.points.length - 1; }
+      if (mag < JERK_ACC / 2) {
+        this.jerk = null;
+        if (j.i >= 0) {
+          const size = BALL_MIN + Math.min(Math.max((j.peak - JERK_ACC) / (30 - JERK_ACC), 0), 1) * (BALL_MAX - BALL_MIN);
+          this.balls.push({ t: j.t, i: j.i, size });
+          this.lastBallT = j.t;
+        }
+      }
+    } else if (mag > JERK_ACC && t - this.lastBallT > JERK_GAP) {
+      this.jerk = { peak: mag, t, i: this.points.length - 1 };
+    }
   }
 
   /** Still again: the velocity must be zero, so its error is a bias over the stroke. */
