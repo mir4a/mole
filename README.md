@@ -207,6 +207,23 @@ more towards the edges (screen-space refraction). Studio reflections and
 highlights go on top. Without a camera picture the glass is plain
 transparency, denser towards the edges.
 
+**Export video** (in playback) plays the clip from the start once and
+records the canvas into a video file with `canvas.captureStream(30)` and
+MediaRecorder (mp4/H.264 where supported, else webm, 8 Mbit/s). The file
+holds the camera picture, the pipe and the balls, not the buttons:
+
+- **Frame:** the canvas renders at 1080×1920 (1920×1080 for landscape video),
+  shown letterboxed on screen meanwhile.
+- **Background:** the camera picture is drawn as a WebGL background, with
+  the same cover crop as on screen.
+- **Orbit:** the view can be turned during the export, and that goes into
+  the file.
+- **Saving:** **Save video** opens the share sheet (on iPhone, *Save Video*
+  puts it in Photos), or downloads the file where there is none. The share
+  sheet only opens from a tap, hence the separate button.
+- **Safari:** the renderer keeps `preserveDrawingBuffer`, because Safari can
+  hand `captureStream` blank WebGL frames without it.
+
 Dragging on the picture detaches the view from the phone. The view starts
 from exactly the frame on screen, with no jump and the horizon's tilt kept:
 

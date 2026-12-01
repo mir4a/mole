@@ -17,7 +17,8 @@ const GLASS = 0xcfeeff;   // a faint cold tint
 
 // ---------------- 3D ----------------
 const canvas = $('gl');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+// preserveDrawingBuffer: Safari can hand captureStream() (video export) blank frames without it
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setClearColor(0x000000, 0);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -28,6 +29,23 @@ const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.position.set(2, 5, 3);
 scene.add(sun);
 scene.environment = studioEnvironment(); // reflections make the pipes glossy
+
+/**
+ * The camera picture as a WebGL background, cropped like the <video> on
+ * screen (cover). Drawn only while exporting: then the canvas alone has to
+ * hold the whole picture. Black for clips without video.
+ */
+const bgScene = new THREE.Scene();
+const bgCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+function addBackground() {
+  bgScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    uniforms: { uVideo: glassU.uVideo, uCover: glassU.uCover, uHasVideo: glassU.uHasVideo },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `uniform sampler2D uVideo; uniform vec2 uCover; uniform float uHasVideo; varying vec2 vUv;
+      void main() { gl_FragColor = uHasVideo > 0.5 ? vec4(texture2D(uVideo, (vUv - 0.5) * uCover + 0.5).rgb, 1.0) : vec4(0.0, 0.0, 0.0, 1.0); }`,
+    depthTest: false, depthWrite: false,
+  })));
+}
 
 /** A small generated studio (bright panels in a grey room) for reflections. */
 function studioEnvironment() {
@@ -69,6 +87,7 @@ const glassU = {
   uRefract: { value: 0.035 },                 // bend, in screen fractions
 };
 glassU.uVideo.value.colorSpace = THREE.NoColorSpace; // sampled as stored (sRGB), like gl_FragColor at that point
+addBackground();
 
 function glassMaterial() {
   const m = new THREE.MeshPhysicalMaterial({
@@ -289,8 +308,7 @@ const debug = { freeCamera: false, camera, get orbitCam() { return orbitCam; }, 
 window.moleFreehand = debug;
 
 /** Field of view of the camera picture as shown (object-fit: cover crops it). */
-function fitCamera() {
-  const W = canvas.clientWidth || window.innerWidth, H = canvas.clientHeight || window.innerHeight;
+function fitCamera(W = canvas.clientWidth || window.innerWidth, H = canvas.clientHeight || window.innerHeight) {
   renderer.setSize(W, H, false);
   const vw = video.videoWidth || (W < H ? 9 : 16), vh = video.videoHeight || (W < H ? 16 : 9);
   const tl = Math.tan((FOV_LONG * DEG) / 2);
@@ -302,7 +320,7 @@ function fitCamera() {
   camera.aspect = W / H;
   camera.updateProjectionMatrix();
 }
-window.addEventListener('resize', fitCamera);
+window.addEventListener('resize', () => { if (!exporting) fitCamera(); });
 
 // ---------------- orbit view ----------------
 // A drag on the picture detaches the view from the phone, starting from
@@ -480,7 +498,7 @@ function enterLive() {
   video.removeAttribute('src');
   video.srcObject = stream;
   video.play().catch(() => {});
-  video.onloadedmetadata = fitCamera;
+  video.onloadedmetadata = () => { if (!exporting) fitCamera(); };
   fitCamera();
   builder = new PipeBuilder();
   pipes.clear();
@@ -557,6 +575,8 @@ function stopRecording() {
 // ---------------- playback ----------------
 function enterPlay(c) {
   mode = 'play';
+  exported = null;
+  $('btn-save').hidden = true;
   setOrbit(false);
   clip = c;
   $('home').hidden = true;
@@ -569,7 +589,7 @@ function enterPlay(c) {
   video.srcObject = null;
   if (clipUrl) URL.revokeObjectURL(clipUrl);
   clipUrl = c.video ? URL.createObjectURL(c.video) : null;
-  if (clipUrl) { video.src = clipUrl; video.onloadedmetadata = fitCamera; } else video.removeAttribute('src');
+  if (clipUrl) { video.src = clipUrl; video.onloadedmetadata = () => { if (!exporting) fitCamera(); }; } else video.removeAttribute('src');
   fitCamera();
   $('play-dur').textContent = fmtTime(c.durationMs / 1000);
   $('hud-state').textContent = 'Replay';
@@ -588,12 +608,95 @@ function setPlaying(on) {
 function clipT() { return clipUrl ? video.currentTime * 1000 : playT; }
 
 $('btn-play').addEventListener('click', () => setPlaying(!playing));
-$('btn-close').addEventListener('click', () => { setPlaying(false); video.removeAttribute('src'); video.load(); goHome(); });
+$('btn-close').addEventListener('click', () => { finishExport(false); setPlaying(false); exported = null; $('btn-save').hidden = true; video.removeAttribute('src'); video.load(); goHome(); });
 $('scrub').addEventListener('input', () => {
   const t = ($('scrub').value / 1000) * clip.durationMs;
   if (clipUrl) video.currentTime = t / 1000; else playT = t;
 });
-video.addEventListener('ended', () => { if (mode === 'play') setPlaying(false); });
+video.addEventListener('ended', () => {
+  if (mode !== 'play') return;
+  setPlaying(false);
+  if (exporting) finishExport(true);
+});
+
+// ---------------- export to a video file ----------------
+// Plays the clip from the start once and records the canvas (camera picture,
+// pipe, balls; not the buttons) with MediaRecorder. The canvas renders at the
+// export size meanwhile, shown on screen in the same proportions. The view can
+// be turned while it runs; that goes into the video too.
+let exporting = null;     // { recorder, chunks, mime }
+let exported = null;      // { blob, name } ready to save
+const exportSize = () => ((video.videoHeight || 16) >= (video.videoWidth || 9) ? [1080, 1920] : [1920, 1080]);
+
+$('btn-export').addEventListener('click', () => (exporting ? finishExport(false) : startExport()));
+$('btn-save').addEventListener('click', saveExport);
+
+async function startExport() {
+  if (!clip) return;
+  const mime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm']
+    .find((m) => window.MediaRecorder?.isTypeSupported?.(m));
+  if (!canvas.captureStream || !window.MediaRecorder || !mime) { toast("This browser can't record the picture into a video.", 5000); return; }
+  setPlaying(false);
+  exported = null;
+  $('btn-save').hidden = true;
+  if (clipUrl) {
+    video.currentTime = 0;
+    await new Promise((res) => { video.addEventListener('seeked', res, { once: true }); setTimeout(res, 1500); });
+  } else playT = 0;
+  // the frame at export size, shown letterboxed in its own proportions
+  const [EW, EH] = exportSize(), k = Math.min(window.innerWidth / EW, window.innerHeight / EH);
+  renderer.setPixelRatio(1);
+  Object.assign(canvas.style, { width: `${EW * k}px`, height: `${EH * k}px`, left: `${(window.innerWidth - EW * k) / 2}px`, top: `${(window.innerHeight - EH * k) / 2}px` });
+  video.style.opacity = '0';
+  const ex = exporting = { chunks: [], mime };
+  fitCamera(EW, EH);
+  const rec = new MediaRecorder(canvas.captureStream(30), { mimeType: mime, videoBitsPerSecond: 8_000_000 });
+  rec.ondataavailable = (e) => { if (e.data?.size) ex.chunks.push(e.data); }; // the last piece arrives after stop()
+  exporting.recorder = rec;
+  rec.start(500);
+  $('btn-export').textContent = 'Cancel export';
+  $('btn-play').disabled = $('btn-close').disabled = $('scrub').disabled = true;
+  setPlaying(true);
+}
+
+/** Stops the export; keep: the clip played to its end, offer the file. */
+function finishExport(keep) {
+  const ex = exporting;
+  if (!ex) return;
+  exporting = null;
+  setPlaying(false);
+  ex.recorder.onstop = () => {
+    if (!keep) { toast('Export cancelled.'); return; }
+    const type = ex.recorder.mimeType || ex.mime, ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const d = new Date(clip.at), pad = (x) => String(x).padStart(2, '0');
+    exported = { blob: new Blob(ex.chunks, { type }), name: `mole-freehand-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.${ext}` };
+    $('btn-save').hidden = false;
+    toast(`Video ready: ${(exported.blob.size / 1e6).toFixed(1)} MB. Tap Save video.`, 5000);
+  };
+  if (ex.recorder.state !== 'inactive') ex.recorder.stop(); else ex.recorder.onstop();
+  // back to the screen's own frame
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  Object.assign(canvas.style, { width: '', height: '', left: '', top: '' });
+  video.style.opacity = '';
+  fitCamera();
+  $('btn-export').textContent = 'Export video';
+  $('btn-play').disabled = $('btn-close').disabled = $('scrub').disabled = false;
+  $('hud-state').textContent = 'Replay';
+}
+
+/** Share sheet where there is one (on iPhone: Save Video puts it in Photos), else a download. */
+async function saveExport() {
+  if (!exported) return;
+  const file = new File([exported.blob], exported.name, { type: exported.blob.type });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e?.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = exported.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
 
 function goHome() {
   mode = 'home';
@@ -642,7 +745,17 @@ function frame(now) {
       orbitCam.updateProjectionMatrix();
       phoneMark.visible = orbitCam.position.distanceTo(camera.position) > 0.12; // not while it would sit on the lens
     }
-    renderer.render(scene, orbit ? orbitCam : camera);
+    if (exporting) {
+      renderer.autoClear = false;
+      renderer.clear();
+      renderer.render(bgScene, bgCam);
+      renderer.render(scene, orbit ? orbitCam : camera);
+      renderer.autoClear = true;
+      $('hud-state').textContent = `Exporting ${fmtTime(clipT() / 1000)} / ${fmtTime(clip.durationMs / 1000)}`;
+      if (!clipUrl && !playing) finishExport(true);
+    } else {
+      renderer.render(scene, orbit ? orbitCam : camera);
+    }
   }
   requestAnimationFrame(frame);
 }
